@@ -1,0 +1,612 @@
+package app
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha1"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base32"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/csv"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/bcrypt"
+)
+
+type App struct {
+	Pool   *pgxpool.Pool
+	Secret string
+	AIOn   bool
+}
+type User struct {
+	ID, Email, Name, Role string
+}
+type ctxKey string
+
+const userKey ctxKey = "user"
+
+func New(pool *pgxpool.Pool) *App {
+	s := os.Getenv("JWT_SECRET")
+	if s == "" {
+		s = "dev-secret-cambiar-en-produccion"
+	}
+	return &App{Pool: pool, Secret: s, AIOn: os.Getenv("AI_ENABLED") == "true"}
+}
+func (a *App) Routes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { write(w, 200, map[string]any{"status": "ok"}) })
+	mux.HandleFunc("POST /api/auth/login", a.login)
+	mux.Handle("GET /api/me", a.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { write(w, 200, user(r)) })))
+	mux.Handle("GET /api/dashboard", a.auth(http.HandlerFunc(a.dashboard)))
+	mux.Handle("GET /api/stock", a.auth(http.HandlerFunc(a.stock)))
+	mux.Handle("GET /api/duplicates", a.auth(http.HandlerFunc(a.duplicates)))
+	mux.Handle("GET /api/movements", a.auth(http.HandlerFunc(a.movements)))
+	mux.Handle("GET /api/audit", a.auth(http.HandlerFunc(a.auditList)))
+	mux.Handle("POST /api/scan/resolve", a.auth(http.HandlerFunc(a.scanResolve)))
+	mux.Handle("POST /api/scan", a.auth(http.HandlerFunc(a.scan)))
+	mux.Handle("POST /api/equipment/import", a.auth(http.HandlerFunc(a.importCSV)))
+	mux.Handle("GET /api/equipment/export.csv", a.auth(http.HandlerFunc(a.exportCSV)))
+	mux.Handle("GET /api/equipment/template.csv", a.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/csv")
+		io.WriteString(w, "codigo,serie,modelo_sku,sede,sububicacion,estado,responsable,cliente,valor_libro\nEQ-001,SERIE1,CAM-01,Matriz,Almacén,IN_WAREHOUSE,,Cliente,1500.00\n")
+	})))
+	mux.Handle("POST /api/counts", a.auth(http.HandlerFunc(a.createCount)))
+	mux.Handle("GET /api/counts", a.auth(http.HandlerFunc(a.listCounts)))
+	mux.Handle("POST /api/counts/{id}/lines", a.auth(http.HandlerFunc(a.countLine)))
+	mux.Handle("POST /api/counts/{id}/close", a.auth(http.HandlerFunc(a.closeCount)))
+	mux.Handle("POST /api/incidents/{id}/close", a.auth(http.HandlerFunc(a.closeIncident)))
+	mux.Handle("POST /api/mfa/enroll", a.auth(http.HandlerFunc(a.mfaEnroll)))
+	mux.Handle("POST /api/mfa/verify", a.auth(http.HandlerFunc(a.mfaVerify)))
+	mux.Handle("GET /api/ai/status", a.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		write(w, 200, map[string]any{"enabled": a.AIOn, "message": "IA apagada por defecto; el inventario funciona sin IA"})
+	})))
+	for _, res := range []string{"users", "sites", "sublocations", "products", "equipment", "incidents"} {
+		res := res
+		mux.Handle("GET /api/"+res, a.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { a.list(w, r, res) })))
+		mux.Handle("POST /api/"+res, a.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { a.create(w, r, res) })))
+		mux.Handle("PUT /api/"+res+"/{id}", a.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { a.update(w, r, res) })))
+		mux.Handle("DELETE /api/"+res+"/{id}", a.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { a.del(w, r, res) })))
+	}
+}
+func write(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+func err(w http.ResponseWriter, code int, msg string) {
+	write(w, code, map[string]any{"error": msg})
+}
+func body(r *http.Request, v any) { json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(v) }
+func user(r *http.Request) User   { u, _ := r.Context().Value(userKey).(User); return u }
+func (a *App) token(u User) string {
+	h := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	p, _ := json.Marshal(map[string]any{"sub": u.ID, "email": u.Email, "name": u.Name, "role": u.Role, "exp": time.Now().Add(12 * time.Hour).Unix()})
+	pl := base64.RawURLEncoding.EncodeToString(p)
+	m := hmac.New(sha256.New, []byte(a.Secret))
+	m.Write([]byte(h + "." + pl))
+	return h + "." + pl + "." + base64.RawURLEncoding.EncodeToString(m.Sum(nil))
+}
+func (a *App) auth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		parts := strings.Split(t, ".")
+		if len(parts) != 3 {
+			err(w, 401, "Tu sesión expiró. Inicia sesión de nuevo.")
+			return
+		}
+		m := hmac.New(sha256.New, []byte(a.Secret))
+		m.Write([]byte(parts[0] + "." + parts[1]))
+		if !hmac.Equal([]byte(base64.RawURLEncoding.EncodeToString(m.Sum(nil))), []byte(parts[2])) {
+			err(w, 401, "Tu sesión expiró. Inicia sesión de nuevo.")
+			return
+		}
+		b, e := base64.RawURLEncoding.DecodeString(parts[1])
+		if e != nil {
+			err(w, 401, "Tu sesión expiró. Inicia sesión de nuevo.")
+			return
+		}
+		var c struct {
+			Sub, Email, Name, Role string
+			Exp                    int64
+		}
+		json.Unmarshal(b, &c)
+		if time.Now().Unix() > c.Exp {
+			err(w, 401, "Tu sesión expiró. Inicia sesión de nuevo.")
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey, User{c.Sub, c.Email, c.Name, c.Role})))
+	})
+}
+func (a *App) login(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Email, Password, MFA string }
+	body(r, &in)
+	var id, name, hash, role string
+	var mfa bool
+	var secret sql.NullString
+	e := a.Pool.QueryRow(r.Context(), `SELECT id::text,name,password_hash,role,mfa_enabled,mfa_secret FROM users WHERE lower(email)=lower($1) AND active`, in.Email).Scan(&id, &name, &hash, &role, &mfa, &secret)
+	if e != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(in.Password)) != nil {
+		err(w, 401, "Correo o contraseña incorrectos")
+		return
+	}
+	if mfa && !ValidTOTP(secret.String, in.MFA, time.Now()) {
+		err(w, 401, "Código MFA incorrecto o faltante")
+		return
+	}
+	u := User{id, strings.ToLower(in.Email), name, role}
+	a.audit(r, u, "login", "Inicio de sesión")
+	write(w, 200, map[string]any{"token": a.token(u), "user": u})
+}
+func (a *App) audit(r *http.Request, u User, action, detail string) {
+	var prev string
+	a.Pool.QueryRow(r.Context(), `SELECT hash FROM audit_logs ORDER BY created_at DESC LIMIT 1`).Scan(&prev)
+	h := sha256.Sum256([]byte(prev + u.Email + action + detail + time.Now().String()))
+	a.Pool.Exec(r.Context(), `INSERT INTO audit_logs(user_id,user_email,action,detail,ip,prev_hash,hash) VALUES($1,$2,$3,$4,$5,$6,$7)`, nullUUID(u.ID), u.Email, action, detail, r.RemoteAddr, prev, hex.EncodeToString(h[:]))
+}
+func nullUUID(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+func rows(ctx context.Context, a *App, q string, args ...any) ([]map[string]any, error) {
+	rs, e := a.Pool.Query(ctx, q, args...)
+	if e != nil {
+		return nil, e
+	}
+	defer rs.Close()
+	out := []map[string]any{}
+	fds := rs.FieldDescriptions()
+	for rs.Next() {
+		vals, e := rs.Values()
+		if e != nil {
+			return nil, e
+		}
+		m := map[string]any{}
+		for i, fd := range fds {
+			v := vals[i]
+			switch x := v.(type) {
+			case [16]byte:
+				v = fmt.Sprintf("%x-%x-%x-%x-%x", x[0:4], x[4:6], x[6:8], x[8:10], x[10:16])
+			case time.Time:
+				v = x.Format(time.RFC3339)
+			}
+			m[string(fd.Name)] = v
+		}
+		out = append(out, m)
+	}
+	return out, rs.Err()
+}
+func (a *App) list(w http.ResponseWriter, r *http.Request, res string) {
+	q := map[string]string{
+		"users":        `SELECT id,email,name,role,active,mfa_enabled,created_at FROM users ORDER BY name`,
+		"sites":        `SELECT * FROM sites ORDER BY name`,
+		"sublocations": `SELECT s.*,si.name site_name FROM sublocations s JOIN sites si ON si.id=s.site_id ORDER BY si.name,s.name`,
+		"products":     `SELECT * FROM products ORDER BY name`,
+		"equipment":    `SELECT e.*,p.name product_name,p.sku,si.name site_name,sub.name sublocation_name FROM equipment e LEFT JOIN products p ON p.id=e.product_id LEFT JOIN sites si ON si.id=e.site_id LEFT JOIN sublocations sub ON sub.id=e.sublocation_id ORDER BY e.created_at,e.code LIMIT 1000`,
+		"incidents":    `SELECT i.*,e.code equipment_code FROM incidents i LEFT JOIN equipment e ON e.id=i.equipment_id ORDER BY i.created_at DESC LIMIT 500`,
+	}[res]
+	out, e := rows(r.Context(), a, q)
+	if e != nil {
+		err(w, 500, "No se pudo consultar")
+		return
+	}
+	write(w, 200, out)
+}
+
+var fields = map[string][]string{
+	"users": {"email", "name", "role", "active"}, "sites": {"name", "address", "city", "lat", "lng", "radius_m", "active"},
+	"sublocations": {"site_id", "name"}, "products": {"sku", "name", "brand", "category", "min_stock", "book_value_cents"},
+	"equipment": {"code", "serial", "product_id", "site_id", "sublocation_id", "status", "responsible", "client_name", "notes", "book_value_cents"},
+	"incidents": {"equipment_id", "title", "description", "severity", "status", "assigned_to"},
+}
+
+func (a *App) create(w http.ResponseWriter, r *http.Request, res string) {
+	if user(r).Role == "LECTURA" {
+		err(w, 403, "Tu rol es solo lectura")
+		return
+	}
+	var in map[string]any
+	body(r, &in)
+	if res == "users" {
+		if user(r).Role != "ADMIN" {
+			err(w, 403, "Solo administración crea usuarios")
+			return
+		}
+		pw, _ := in["password"].(string)
+		if len(pw) < 10 {
+			err(w, 400, "La contraseña debe tener al menos 10 caracteres")
+			return
+		}
+		h, _ := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+		var id string
+		e := a.Pool.QueryRow(r.Context(), `INSERT INTO users(email,name,password_hash,role) VALUES($1,$2,$3,$4) RETURNING id::text`, in["email"], in["name"], string(h), strOr(in["role"], "OPERADOR")).Scan(&id)
+		if e != nil {
+			err(w, 400, "No se pudo crear: revisa correo único")
+			return
+		}
+		a.audit(r, user(r), "usuario_creado", fmt.Sprint(in["email"]))
+		write(w, 201, map[string]any{"id": id})
+		return
+	}
+	if res == "incidents" {
+		in["sla_due_at"] = SLADue(strOr(in["severity"], "MEDIA"), time.Now())
+		cols := append(append([]string{}, fields[res]...), "sla_due_at", "created_by")
+		in["created_by"] = user(r).ID
+		a.insert(w, r, res, cols, in)
+		return
+	}
+	a.insert(w, r, res, fields[res], in)
+}
+func strOr(v any, d string) string {
+	if s, ok := v.(string); ok && s != "" {
+		return s
+	}
+	return d
+}
+func (a *App) insert(w http.ResponseWriter, r *http.Request, res string, cols []string, in map[string]any) {
+	ph, args := []string{}, []any{}
+	for i, c := range cols {
+		ph = append(ph, "$"+strconv.Itoa(i+1))
+		v := in[c]
+		if s, ok := v.(string); ok && s == "" && strings.HasSuffix(c, "_id") {
+			v = nil
+		}
+		args = append(args, v)
+	}
+	var id string
+	e := a.Pool.QueryRow(r.Context(), fmt.Sprintf(`INSERT INTO %s(%s) VALUES(%s) RETURNING id::text`, res, strings.Join(cols, ","), strings.Join(ph, ",")), args...).Scan(&id)
+	if e != nil {
+		err(w, 400, "No se pudo guardar: revisa datos únicos y referencias")
+		return
+	}
+	a.audit(r, user(r), res+"_creado", id)
+	write(w, 201, map[string]any{"id": id})
+}
+func (a *App) update(w http.ResponseWriter, r *http.Request, res string) {
+	if user(r).Role == "LECTURA" {
+		err(w, 403, "Tu rol es solo lectura")
+		return
+	}
+	var in map[string]any
+	body(r, &in)
+	sets, args := []string{}, []any{}
+	for _, c := range fields[res] {
+		if v, ok := in[c]; ok {
+			args = append(args, v)
+			sets = append(sets, fmt.Sprintf("%s=$%d", c, len(args)))
+		}
+	}
+	if len(sets) == 0 {
+		err(w, 400, "Nada que actualizar")
+		return
+	}
+	args = append(args, r.PathValue("id"))
+	ct, e := a.Pool.Exec(r.Context(), fmt.Sprintf(`UPDATE %s SET %s WHERE id=$%d`, res, strings.Join(sets, ","), len(args)), args...)
+	if e != nil || ct.RowsAffected() == 0 {
+		err(w, 404, "No encontrado")
+		return
+	}
+	a.audit(r, user(r), res+"_actualizado", r.PathValue("id"))
+	write(w, 200, map[string]any{"ok": true})
+}
+func (a *App) del(w http.ResponseWriter, r *http.Request, res string) {
+	if user(r).Role != "ADMIN" {
+		err(w, 403, "Solo administración elimina")
+		return
+	}
+	ct, e := a.Pool.Exec(r.Context(), fmt.Sprintf(`DELETE FROM %s WHERE id=$1`, res), r.PathValue("id"))
+	if e != nil || ct.RowsAffected() == 0 {
+		err(w, 404, "No encontrado o tiene historial")
+		return
+	}
+	a.audit(r, user(r), res+"_eliminado", r.PathValue("id"))
+	write(w, 200, map[string]any{"ok": true})
+}
+func (a *App) dashboard(w http.ResponseWriter, r *http.Request) {
+	out, _ := rows(r.Context(), a, `SELECT (SELECT count(*) FROM equipment) equipment,(SELECT count(*) FROM equipment WHERE status='INSTALLED') installed,(SELECT count(*) FROM equipment WHERE status='IN_WAREHOUSE') warehouse,(SELECT count(*) FROM equipment WHERE status='IN_REPAIR') repair,(SELECT count(*) FROM incidents WHERE status<>'CLOSED') open_incidents,(SELECT coalesce(sum(book_value_cents),0) FROM equipment) book_value_cents,(SELECT count(*) FROM products p WHERE (SELECT count(*) FROM equipment e WHERE e.product_id=p.id AND e.status='IN_WAREHOUSE')<p.min_stock) below_min`)
+	write(w, 200, out[0])
+}
+func (a *App) stock(w http.ResponseWriter, r *http.Request) {
+	out, _ := rows(r.Context(), a, `SELECT si.name site,coalesce(sub.name,'') sublocation,e.status,count(*) qty,coalesce(sum(e.book_value_cents),0) book_value_cents FROM equipment e LEFT JOIN sites si ON si.id=e.site_id LEFT JOIN sublocations sub ON sub.id=e.sublocation_id GROUP BY si.name,sub.name,e.status ORDER BY si.name,sub.name,e.status`)
+	write(w, 200, out)
+}
+func (a *App) duplicates(w http.ResponseWriter, r *http.Request) {
+	out, _ := rows(r.Context(), a, `SELECT serial,count(*) qty,string_agg(code,', ') codes FROM equipment WHERE serial<>'' GROUP BY serial HAVING count(*)>1`)
+	write(w, 200, out)
+}
+func (a *App) movements(w http.ResponseWriter, r *http.Request) {
+	out, _ := rows(r.Context(), a, `SELECT m.*,e.code,u.email user_email FROM movements m LEFT JOIN equipment e ON e.id=m.equipment_id LEFT JOIN users u ON u.id=m.user_id ORDER BY m.created_at DESC LIMIT 500`)
+	write(w, 200, out)
+}
+func (a *App) auditList(w http.ResponseWriter, r *http.Request) {
+	out, _ := rows(r.Context(), a, `SELECT id,user_email,action,detail,ip,created_at FROM audit_logs ORDER BY created_at DESC LIMIT 500`)
+	write(w, 200, out)
+}
+func (a *App) scanResolve(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Code string }
+	body(r, &in)
+	out, _ := rows(r.Context(), a, `SELECT e.*,p.name product_name,si.name site_name FROM equipment e LEFT JOIN products p ON p.id=e.product_id LEFT JOIN sites si ON si.id=e.site_id WHERE e.code=$1 OR e.serial=$1 LIMIT 1`, strings.TrimSpace(in.Code))
+	if len(out) == 0 {
+		err(w, 404, "Código no encontrado")
+		return
+	}
+	write(w, 200, out[0])
+}
+func DistanceM(lat1, lng1, lat2, lng2 float64) float64 {
+	p := math.Pi / 180
+	h := math.Sin((lat2-lat1)*p/2)*math.Sin((lat2-lat1)*p/2) + math.Cos(lat1*p)*math.Cos(lat2*p)*math.Sin((lng2-lng1)*p/2)*math.Sin((lng2-lng1)*p/2)
+	return 12742000 * math.Asin(math.Sqrt(h))
+}
+func (a *App) scan(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Code, Status, SiteID, SublocationID, ClientEventID, Notes string
+		Lat, Lng                                                  *float64
+	}
+	body(r, &in)
+	var id, oldStatus string
+	var oldSite sql.NullString
+	e := a.Pool.QueryRow(r.Context(), `SELECT id::text,status,site_id::text FROM equipment WHERE code=$1 OR serial=$1`, in.Code).Scan(&id, &oldStatus, &oldSite)
+	if e != nil {
+		err(w, 404, "Código no encontrado")
+		return
+	}
+	if oldStatus == "RETIRED" {
+		err(w, 409, "Equipo dado de baja: no se puede mover")
+		return
+	}
+	outRadius := false
+	if in.Lat != nil && in.SiteID != "" {
+		var slat, slng sql.NullFloat64
+		var radius int
+		a.Pool.QueryRow(r.Context(), `SELECT lat,lng,radius_m FROM sites WHERE id=$1`, in.SiteID).Scan(&slat, &slng, &radius)
+		if slat.Valid && DistanceM(*in.Lat, *in.Lng, slat.Float64, slng.Float64) > float64(radius) {
+			outRadius = true
+		}
+	}
+	ct, e := a.Pool.Exec(r.Context(), `INSERT INTO movements(equipment_id,user_id,type,from_site_id,to_site_id,from_status,to_status,lat,lng,out_of_radius,client_event_id,notes) VALUES($1,$2,'SCAN',$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(client_event_id) DO NOTHING`, id, user(r).ID, nullUUID(oldSite.String), nullUUID(in.SiteID), oldStatus, strOr(in.Status, oldStatus), in.Lat, in.Lng, outRadius, nullStr(in.ClientEventID), in.Notes)
+	if e != nil {
+		err(w, 400, "No se pudo registrar escaneo")
+		return
+	}
+	if ct.RowsAffected() == 0 {
+		write(w, 200, map[string]any{"ok": true, "duplicate": true, "message": "Escaneo ya registrado, no se duplicó"})
+		return
+	}
+	a.Pool.Exec(r.Context(), `UPDATE equipment SET status=$2,site_id=coalesce($3,site_id),sublocation_id=coalesce($4,sublocation_id),updated_at=now() WHERE id=$1`, id, strOr(in.Status, oldStatus), nullUUID(in.SiteID), nullUUID(in.SublocationID))
+	a.audit(r, user(r), "escaneo", in.Code)
+	write(w, 200, map[string]any{"ok": true, "out_of_radius": outRadius})
+}
+func nullStr(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+func SLADue(sev string, now time.Time) time.Time {
+	h := map[string]int{"CRITICA": 4, "ALTA": 8, "MEDIA": 24, "BAJA": 72}[strings.ToUpper(sev)]
+	if h == 0 {
+		h = 24
+	}
+	return now.Add(time.Duration(h) * time.Hour)
+}
+func (a *App) closeIncident(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Destination string }
+	body(r, &in)
+	if !map[string]bool{"TALLER": true, "REPARADO": true, "BAJA": true}[in.Destination] {
+		err(w, 400, "Cerrar exige destino: TALLER, REPARADO o BAJA")
+		return
+	}
+	var eq sql.NullString
+	e := a.Pool.QueryRow(r.Context(), `UPDATE incidents SET status='CLOSED',destination=$2,closed_at=now() WHERE id=$1 RETURNING equipment_id::text`, r.PathValue("id"), in.Destination).Scan(&eq)
+	if e != nil {
+		err(w, 404, "Incidencia no encontrada")
+		return
+	}
+	if eq.Valid {
+		st := map[string]string{"TALLER": "IN_REPAIR", "REPARADO": "IN_WAREHOUSE", "BAJA": "RETIRED"}[in.Destination]
+		a.Pool.Exec(r.Context(), `UPDATE equipment SET status=$2 WHERE id=$1`, eq.String, st)
+	}
+	a.audit(r, user(r), "incidencia_cerrada", in.Destination)
+	write(w, 200, map[string]any{"ok": true})
+}
+func (a *App) createCount(w http.ResponseWriter, r *http.Request) {
+	var in struct{ SiteID, Mode string }
+	body(r, &in)
+	var id string
+	e := a.Pool.QueryRow(r.Context(), `INSERT INTO count_sessions(site_id,mode,created_by) VALUES($1,$2,$3) RETURNING id::text`, nullUUID(in.SiteID), strOr(in.Mode, "MANUAL"), user(r).ID).Scan(&id)
+	if e != nil {
+		err(w, 400, "No se pudo crear conteo")
+		return
+	}
+	// líneas esperadas por equipo de la sede (conteo ciego: front no muestra esperado al contar)
+	a.Pool.Exec(r.Context(), `INSERT INTO count_lines(session_id,product_id,equipment_id,sublocation_id,expected,counted) SELECT $1,product_id,id,sublocation_id,1,0 FROM equipment WHERE site_id=$2 AND status<>'RETIRED' ON CONFLICT DO NOTHING`, id, nullUUID(in.SiteID))
+	write(w, 201, map[string]any{"id": id})
+}
+func (a *App) listCounts(w http.ResponseWriter, r *http.Request) {
+	out, _ := rows(r.Context(), a, `SELECT c.*,si.name site_name,(SELECT count(*) FROM count_lines l WHERE l.session_id=c.id) lines,(SELECT count(*) FROM count_lines l WHERE l.session_id=c.id AND l.counted<>l.expected) differences FROM count_sessions c LEFT JOIN sites si ON si.id=c.site_id ORDER BY c.created_at DESC LIMIT 100`)
+	write(w, 200, out)
+}
+func (a *App) countLine(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Code, EquipmentID, SublocationID string
+		Counted                          *int
+	}
+	body(r, &in)
+	eq := in.EquipmentID
+	if eq == "" && in.Code != "" {
+		a.Pool.QueryRow(r.Context(), `SELECT id::text FROM equipment WHERE code=$1 OR serial=$1`, in.Code).Scan(&eq)
+	}
+	if eq == "" {
+		err(w, 404, "Equipo no encontrado")
+		return
+	}
+	counted := 1
+	if in.Counted != nil {
+		counted = *in.Counted
+	}
+	_, e := a.Pool.Exec(r.Context(), `INSERT INTO count_lines(session_id,equipment_id,sublocation_id,expected,counted) VALUES($1,$2,$3,1,$4) ON CONFLICT(session_id,equipment_id) DO UPDATE SET counted=EXCLUDED.counted`, r.PathValue("id"), eq, nullUUID(in.SublocationID), counted)
+	if e != nil {
+		err(w, 400, "No se pudo registrar línea; no mezcles manual y escaneo en la misma línea")
+		return
+	}
+	write(w, 200, map[string]any{"ok": true, "blind": true})
+}
+func CountHasDifferences(expected, counted []int) bool {
+	for i := range expected {
+		if i >= len(counted) || expected[i] != counted[i] {
+			return true
+		}
+	}
+	return len(expected) != len(counted)
+}
+func (a *App) closeCount(w http.ResponseWriter, r *http.Request) {
+	var diffs int
+	a.Pool.QueryRow(r.Context(), `SELECT count(*) FROM count_lines WHERE session_id=$1 AND counted<>expected`, r.PathValue("id")).Scan(&diffs)
+	if diffs > 0 && user(r).Role != "ADMIN" {
+		err(w, 403, "Hay diferencias: debe cerrar administración/supervisión")
+		return
+	}
+	ct, e := a.Pool.Exec(r.Context(), `UPDATE count_sessions SET status='CLOSED',closed_by=$2,closed_at=now() WHERE id=$1 AND status='OPEN'`, r.PathValue("id"), user(r).ID)
+	if e != nil || ct.RowsAffected() == 0 {
+		err(w, 404, "Conteo no encontrado o ya cerrado")
+		return
+	}
+	a.audit(r, user(r), "conteo_cerrado", fmt.Sprintf("diferencias=%d", diffs))
+	write(w, 200, map[string]any{"ok": true, "differences": diffs})
+}
+func ParseCSV(data []byte) ([][]string, error) {
+	return csv.NewReader(strings.NewReader(string(data))).ReadAll()
+}
+func (a *App) importCSV(w http.ResponseWriter, r *http.Request) {
+	confirm := r.URL.Query().Get("confirm") == "true"
+	f, _, e := r.FormFile("file")
+	if e != nil {
+		err(w, 400, "Sube un archivo CSV")
+		return
+	}
+	defer f.Close()
+	b, _ := io.ReadAll(io.LimitReader(f, 5<<20))
+	recs, e := ParseCSV(b)
+	if e != nil || len(recs) < 2 {
+		err(w, 400, "CSV inválido o vacío")
+		return
+	}
+	head := map[string]int{}
+	for i, h := range recs[0] {
+		head[strings.ToLower(strings.TrimSpace(h))] = i
+	}
+	get := func(rec []string, k string) string {
+		if i, ok := head[k]; ok && i < len(rec) {
+			return strings.TrimSpace(rec[i])
+		}
+		return ""
+	}
+	errs, ok := []string{}, 0
+	for ln, rec := range recs[1:] {
+		code, sku, site := get(rec, "codigo"), get(rec, "modelo_sku"), get(rec, "sede")
+		var pid, sid sql.NullString
+		a.Pool.QueryRow(r.Context(), `SELECT id::text FROM products WHERE sku=$1`, sku).Scan(&pid)
+		a.Pool.QueryRow(r.Context(), `SELECT id::text FROM sites WHERE name=$1`, site).Scan(&sid)
+		if code == "" || !pid.Valid || !sid.Valid {
+			errs = append(errs, fmt.Sprintf("Línea %d: falta código o modelo/sede no existe (no se inventa)", ln+2))
+			continue
+		}
+		if !confirm {
+			ok++
+			continue
+		}
+		val, _ := strconv.ParseFloat(strings.ReplaceAll(get(rec, "valor_libro"), ",", ""), 64)
+		_, e := a.Pool.Exec(r.Context(), `INSERT INTO equipment(code,serial,product_id,site_id,status,responsible,client_name,book_value_cents) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, code, get(rec, "serie"), pid.String, sid.String, strOr(get(rec, "estado"), "IN_WAREHOUSE"), get(rec, "responsable"), get(rec, "cliente"), int64(val*100))
+		if e != nil {
+			errs = append(errs, fmt.Sprintf("Línea %d: código duplicado o dato inválido", ln+2))
+		} else {
+			ok++
+		}
+	}
+	a.audit(r, user(r), "importacion_csv", fmt.Sprintf("confirm=%v ok=%d errores=%d", confirm, ok, len(errs)))
+	write(w, 200, map[string]any{"confirm": confirm, "ok": ok, "errors": errs})
+}
+func (a *App) exportCSV(w http.ResponseWriter, r *http.Request) {
+	out, _ := rows(r.Context(), a, `SELECT e.code,e.serial,p.sku,si.name sede,sub.name sububicacion,e.status,e.responsible,e.client_name,e.book_value_cents FROM equipment e LEFT JOIN products p ON p.id=e.product_id LEFT JOIN sites si ON si.id=e.site_id LEFT JOIN sublocations sub ON sub.id=e.sublocation_id ORDER BY e.code`)
+	w.Header().Set("Content-Type", "text/csv")
+	cw := csv.NewWriter(w)
+	cw.Write([]string{"codigo", "serie", "modelo_sku", "sede", "sububicacion", "estado", "responsable", "cliente", "valor_libro_centavos"})
+	keys := []string{"code", "serial", "sku", "sede", "sububicacion", "status", "responsible", "client_name", "book_value_cents"}
+	for _, m := range out {
+		rec := []string{}
+		for _, k := range keys {
+			rec = append(rec, fmt.Sprint(m[k]))
+		}
+		cw.Write(rec)
+	}
+	cw.Flush()
+}
+func NewTOTPSecret() string {
+	b := make([]byte, 20)
+	rand.Read(b)
+	return base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b)
+}
+func TOTPCode(secret string, t time.Time) string {
+	key, e := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(secret))
+	if e != nil {
+		return ""
+	}
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(t.Unix()/30))
+	m := hmac.New(sha1.New, key)
+	m.Write(buf[:])
+	s := m.Sum(nil)
+	o := s[len(s)-1] & 0xf
+	v := (binary.BigEndian.Uint32(s[o:o+4]) & 0x7fffffff) % 1000000
+	return fmt.Sprintf("%06d", v)
+}
+func ValidTOTP(secret, code string, t time.Time) bool {
+	if secret == "" || code == "" {
+		return false
+	}
+	for _, d := range []time.Duration{-30 * time.Second, 0, 30 * time.Second} {
+		if hmac.Equal([]byte(TOTPCode(secret, t.Add(d))), []byte(code)) {
+			return true
+		}
+	}
+	return false
+}
+func (a *App) mfaEnroll(w http.ResponseWriter, r *http.Request) {
+	secret := NewTOTPSecret()
+	a.Pool.Exec(r.Context(), `UPDATE users SET mfa_secret=$2,mfa_enabled=false WHERE id=$1`, user(r).ID, secret)
+	write(w, 200, map[string]any{"secret": secret, "message": "Guárdalo en tu app autenticadora y verifica un código para activar"})
+}
+func (a *App) mfaVerify(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Code string }
+	body(r, &in)
+	var secret sql.NullString
+	a.Pool.QueryRow(r.Context(), `SELECT mfa_secret FROM users WHERE id=$1`, user(r).ID).Scan(&secret)
+	if !ValidTOTP(secret.String, in.Code, time.Now()) {
+		err(w, 400, "Código incorrecto")
+		return
+	}
+	a.Pool.Exec(r.Context(), `UPDATE users SET mfa_enabled=true WHERE id=$1`, user(r).ID)
+	write(w, 200, map[string]any{"ok": true})
+}
+func SortedKeys(m map[string]any) []string {
+	ks := []string{}
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
