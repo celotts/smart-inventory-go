@@ -28,6 +28,10 @@ services:
       JWT_SECRET: ${JWT_SECRET:-dev-secret-cambiar-en-produccion}
       SEED_DEMO: ${SEED_DEMO:-true}
       AI_ENABLED: ${AI_ENABLED:-false}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_VISION_MODEL: ${OLLAMA_VISION_MODEL:-qwen3.5:4b}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports: ["${API_PORT:-8082}:8082"]
     depends_on:
       postgres:

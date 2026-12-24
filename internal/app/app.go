@@ -38,6 +38,7 @@ type App struct {
 	Pool   *pgxpool.Pool
 	Secret string
 	AIOn   bool
+	vision visionClient
 }
 type User struct {
 	ID, Email, Name, Role string
@@ -51,7 +52,20 @@ func New(pool *pgxpool.Pool) *App {
 	if s == "" {
 		s = "dev-secret-cambiar-en-produccion"
 	}
-	return &App{Pool: pool, Secret: s, AIOn: os.Getenv("AI_ENABLED") == "true"}
+	ollamaURL := os.Getenv("OLLAMA_BASE_URL")
+	if ollamaURL == "" {
+		ollamaURL = "http://localhost:11434"
+	}
+	visionModel := os.Getenv("OLLAMA_VISION_MODEL")
+	if visionModel == "" {
+		visionModel = "qwen3.5:4b"
+	}
+	return &App{
+		Pool:   pool,
+		Secret: s,
+		AIOn:   os.Getenv("AI_ENABLED") == "true",
+		vision: newOllamaVisionClient(ollamaURL, visionModel),
+	}
 }
 func (a *App) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { write(w, 200, map[string]any{"status": "ok"}) })
@@ -63,6 +77,7 @@ func (a *App) Routes(mux *http.ServeMux) {
 	mux.Handle("GET /api/movements", a.auth(http.HandlerFunc(a.movements)))
 	mux.Handle("GET /api/audit", a.auth(http.HandlerFunc(a.auditList)))
 	mux.Handle("POST /api/code-preview", a.auth(http.HandlerFunc(a.codePreview)))
+	mux.Handle("POST /api/codes/extract", a.auth(http.HandlerFunc(a.extractCodes)))
 	mux.Handle("POST /api/scan/resolve", a.auth(http.HandlerFunc(a.scanResolve)))
 	mux.Handle("POST /api/scan", a.auth(http.HandlerFunc(a.scan)))
 	mux.Handle("POST /api/equipment/import", a.auth(http.HandlerFunc(a.importCSV)))

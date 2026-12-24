@@ -42,8 +42,11 @@ async function renderCodeImage(value,format,selector){
 function positionPreviewBesideScanner(readerSelector,videoSelector,controlsSelector,previewSelector,beforeSelector){
   const reader=$(readerSelector),video=$(videoSelector),controls=$(controlsSelector).parentElement,preview=$(previewSelector),before=$(beforeSelector),card=reader.closest('.card');
   const camera=document.createElement('div'),layout=document.createElement('div');
+  const cameraPlaceholder=document.createElement('div'),placeholder=document.createElement('div');
   camera.className='scan-camera';layout.className='scan-preview-layout';
-  camera.append(reader,video);layout.append(camera,preview,controls);
+  cameraPlaceholder.className='scan-camera-placeholder';cameraPlaceholder.textContent='Presiona «Abrir cámara» para comenzar.';
+  placeholder.className='scan-preview scan-preview-placeholder';placeholder.textContent='La vista previa aparecerá aquí al escanear.';
+  camera.append(cameraPlaceholder,reader,video);layout.append(camera,preview,placeholder,controls);
   card.insertBefore(layout,before);
 }
 function queue(){return JSON.parse(localStorage.getItem('si_queue')||'[]')} function setQueue(q){localStorage.setItem('si_queue',JSON.stringify(q));const el=$('#queue'); if(el) el.textContent=q.length?`Pendientes offline: ${q.length}`:''}
@@ -96,60 +99,257 @@ async function openPicker({title,endpoint,emptyMsg,badge,onPick}){
 const openClientModal=onPick=>openPicker({title:'Seleccionar cliente',endpoint:'/api/clients',emptyMsg:'No hay clientes registrados. Créalos en Catálogo.',badge:c=>c.is_internal?'Depósito':'',onPick});
 const openResponsibleModal=onPick=>openPicker({title:'Seleccionar responsable',endpoint:'/api/responsibles',emptyMsg:'No hay responsables registrados. Créalos en Catálogo.',onPick});
 
-function loadScriptOnce(src){
-  return new Promise((ok,bad)=>{if([...document.scripts].some(x=>x.src&&x.src.includes('html5-qrcode')))return ok();const sc=document.createElement('script');sc.src=src;sc.onload=ok;sc.onerror=()=>bad(new Error('No se pudo cargar lector'));document.head.appendChild(sc)});
+const html5QrcodeURL='https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js';
+const heicConverterURL='https://cdn.jsdelivr.net/npm/heic-to@1.6.7/dist/iife/heic-to.js';
+const tiffPakoURL='https://cdn.jsdelivr.net/npm/pako@1.0.11/dist/pako.min.js';
+const tiffDecoderURL='https://cdn.jsdelivr.net/npm/utif@3.1.0/UTIF.min.js';
+const scriptLoadPromises=new Map();
+function loadScriptOnce(src,isReady,loadError){
+  if(isReady())return Promise.resolve();
+  const pending=scriptLoadPromises.get(src);
+  if(pending)return pending;
+  const promise=new Promise((resolve,reject)=>{
+    const script=document.createElement('script');script.src=src;script.async=true;
+    script.onload=()=>{
+      scriptLoadPromises.delete(src);
+      if(isReady()){resolve();return}
+      script.remove();reject(new Error('El componente cargó, pero no se pudo inicializar.'));
+    };
+    script.onerror=()=>{
+      scriptLoadPromises.delete(src);script.remove();reject(new Error(loadError));
+    };
+    document.head.appendChild(script);
+  });
+  scriptLoadPromises.set(src,promise);
+  return promise;
+}
+function isHeicFile(file){
+  return /\.(heic|heif)$/i.test(file?.name||'')||/^image\/hei[cf](?:-sequence)?$/i.test(file?.type||'');
+}
+function isTiffFile(file){
+  return /\.(tif|tiff)$/i.test(file?.name||'')||/^image\/(?:x-)?tiff$/i.test(file?.type||'');
+}
+function isImageFile(file){
+  return Boolean(file&&(file.type.startsWith('image/')||/\.(png|jpe?g|gif|webp|avif|bmp|svg|tif|tiff|heic|heif|jxl)$/i.test(file.name||'')));
+}
+async function convertTiffToPng(file,onStatus){
+  onStatus('Convirtiendo TIFF a PNG en este dispositivo…');
+  await loadScriptOnce(tiffPakoURL,()=>Boolean(window.pako),'No se pudo cargar el soporte TIFF. Comprueba tu conexión e inténtalo de nuevo.');
+  await loadScriptOnce(tiffDecoderURL,()=>Boolean(window.UTIF),'No se pudo cargar el lector TIFF. Comprueba tu conexión e inténtalo de nuevo.');
+  const buffer=await file.arrayBuffer();
+  let pages;
+  try{pages=window.UTIF.decode(buffer)}catch(error){throw new Error('No se pudo decodificar la imagen TIFF. '+(error.message||'El archivo puede estar dañado o usar una compresión no compatible.'))}
+  const page=pages?.[0],tagValue=value=>Array.isArray(value)||ArrayBuffer.isView(value)?value[0]:value;
+  const width=Number(tagValue(page?.t256)),height=Number(tagValue(page?.t257));
+  if(!page||!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width<1||height<1)throw new Error('El archivo TIFF no contiene una imagen válida.');
+  if(width*height>40_000_000)throw new Error('La imagen TIFF supera 40 megapíxeles y no se puede procesar con seguridad en el navegador.');
+  try{
+    window.UTIF.decodeImage(buffer,page);
+    const rgba=window.UTIF.toRGBA8(page),canvas=document.createElement('canvas');
+    canvas.width=width;canvas.height=height;
+    const context=canvas.getContext('2d');
+    if(!context)throw new Error('No se pudo preparar la imagen TIFF.');
+    const pixels=context.createImageData(width,height);
+    pixels.data.set(rgba);context.putImageData(pixels,0,0);
+    const png=await new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(new Error('No se pudo convertir la imagen TIFF a PNG.')),'image/png'));
+    return new File([png],(file.name||'foto').replace(/\.(tif|tiff)$/i,'')+'.png',{type:'image/png',lastModified:file.lastModified});
+  }catch(error){throw new Error('No se pudo convertir la imagen TIFF. '+(error.message||'El archivo puede estar dañado o usar una compresión no compatible.'))}
+}
+async function preparePhotoImage(file,onStatus){
+  if(!isImageFile(file))throw new Error('Selecciona una imagen válida.');
+  if(isTiffFile(file))return convertTiffToPng(file,onStatus);
+  if(!isHeicFile(file))return file;
+  onStatus('Convirtiendo foto HEIC a JPEG en este dispositivo…');
+  await loadScriptOnce(heicConverterURL,()=>typeof window.HeicTo==='function','No se pudo cargar el conversor HEIC. Comprueba tu conexión e inténtalo de nuevo.');
+  let converted;
+  try{converted=await window.HeicTo({blob:file,type:'image/jpeg',quality:.92})}
+  catch(error){throw new Error('No se pudo convertir la foto HEIC. '+(error.message||'Prueba guardarla como JPG.'))}
+  const blob=converted;
+  if(!(blob instanceof Blob)||!blob.size)throw new Error('El conversor HEIC no produjo una imagen JPEG válida.');
+  return new File([blob],(file.name||'foto').replace(/\.(heic|heif)$/i,'')+'.jpg',{type:'image/jpeg',lastModified:file.lastModified});
+}
+function thresholdQrCanvas(canvas){
+  const context=canvas.getContext('2d',{willReadFrequently:true});
+  if(!context)throw new Error('No se pudo preparar la imagen.');
+  const pixels=context.getImageData(0,0,canvas.width,canvas.height),histogram=new Uint32Array(256);
+  let totalLuminance=0;
+  for(let i=0;i<pixels.data.length;i+=4){
+    const luminance=Math.round(.299*pixels.data[i]+.587*pixels.data[i+1]+.114*pixels.data[i+2]);
+    histogram[luminance]++;totalLuminance+=luminance;
+  }
+  let backgroundWeight=0,backgroundLuminance=0,bestVariance=-1,threshold=127;
+  for(let level=0;level<256;level++){
+    backgroundWeight+=histogram[level];if(!backgroundWeight)continue;
+    const foregroundWeight=pixels.data.length/4-backgroundWeight;if(!foregroundWeight)break;
+    backgroundLuminance+=level*histogram[level];
+    const difference=backgroundLuminance/backgroundWeight-(totalLuminance-backgroundLuminance)/foregroundWeight;
+    const variance=backgroundWeight*foregroundWeight*difference*difference;
+    if(variance>bestVariance){bestVariance=variance;threshold=level;}
+  }
+  threshold=Math.max(70,Math.min(210,threshold));
+  for(let i=0;i<pixels.data.length;i+=4){
+    const luminance=.299*pixels.data[i]+.587*pixels.data[i+1]+.114*pixels.data[i+2],value=luminance<threshold?0:255;
+    pixels.data[i]=value;pixels.data[i+1]=value;pixels.data[i+2]=value;
+  }
+  context.putImageData(pixels,0,0);
+  return canvas;
+}
+function upscaleQrCanvas(source){
+  const scale=Math.max(1,Math.min(4,1600/Math.max(source.width,source.height)));
+  if(scale===1)return source;
+  const canvas=document.createElement('canvas');
+  canvas.width=Math.round(source.width*scale);canvas.height=Math.round(source.height*scale);
+  const context=canvas.getContext('2d');
+  if(!context)throw new Error('No se pudo ampliar la imagen.');
+  context.imageSmoothingEnabled=false;context.drawImage(source,0,0,canvas.width,canvas.height);
+  return canvas;
+}
+async function qrImageVariants(file){
+  if(!isImageFile(file))throw new Error('Selecciona una imagen válida.');
+  let image,objectUrl,bitmapError;
+  try{
+    if('createImageBitmap' in window){
+      try{image=await createImageBitmap(file)}catch(error){bitmapError=error}
+    }
+    if(!image){
+      objectUrl=URL.createObjectURL(file);image=new Image();image.src=objectUrl;
+      try{await image.decode()}catch(error){throw new Error('Este navegador no pudo decodificar el formato de la imagen. Prueba JPG, PNG, WebP, AVIF, TIFF o HEIC/HEIF. '+(error.message||bitmapError?.message||''))}
+    }
+    const sourceWidth=image.width||image.naturalWidth,sourceHeight=image.height||image.naturalHeight;
+    if(!sourceWidth||!sourceHeight)throw new Error('No se pudo abrir la imagen.');
+    const scale=Math.min(2,1600/Math.max(sourceWidth,sourceHeight));
+    const canvas=document.createElement('canvas');
+    canvas.width=Math.max(1,Math.round(sourceWidth*scale));canvas.height=Math.max(1,Math.round(sourceHeight*scale));
+    const context=canvas.getContext('2d',{willReadFrequently:true});
+    if(!context)throw new Error('No se pudo preparar la imagen.');
+    context.imageSmoothingEnabled=scale<1;
+    if(scale<1)context.imageSmoothingQuality='high';
+    context.drawImage(image,0,0,canvas.width,canvas.height);
+    const toPng=(source,name)=>new Promise((resolve,reject)=>source.toBlob(blob=>blob?resolve(new File([blob],name,{type:'image/png'})):reject(new Error('No se pudo procesar la imagen.')),'image/png'));
+    const variants=[file,await toPng(canvas,'qr-enlarged.png')],cropWidth=Math.max(1,Math.round(canvas.width*.6));
+    const cropPositions=[...new Set([0,Math.round((canvas.width-cropWidth)/2),canvas.width-cropWidth])];
+    const crops=cropPositions.map(x=>{
+      const crop=document.createElement('canvas');crop.width=cropWidth;crop.height=canvas.height;
+      const cropContext=crop.getContext('2d');
+      if(!cropContext)throw new Error('No se pudo recortar la imagen.');
+      cropContext.drawImage(canvas,x,0,cropWidth,canvas.height,0,0,cropWidth,canvas.height);
+      return upscaleQrCanvas(crop);
+    });
+    variants.push(await toPng(thresholdQrCanvas(canvas),'qr-high-contrast.png'));
+    for(let i=0;i<crops.length;i++)variants.push(await toPng(crops[i],`qr-crop-${i}.png`));
+    for(let i=0;i<crops.length;i++)variants.push(await toPng(thresholdQrCanvas(crops[i]),`qr-crop-${i}-high-contrast.png`));
+    return variants;
+  }finally{
+    image?.close?.();
+    if(objectUrl)URL.revokeObjectURL(objectUrl);
+  }
 }
 function createScanner({readerId,videoId,msgId,onCode,zoomInId,zoomOutId,previewId}){
-  let stream=null,timer=null,h5=null,last='',lastAt=0;
+  let stream=null,timer=null,fallbackTimer=null,h5=null,last='',lastAt=0,scanGeneration=0;
   const msg=(t)=>{const el=$(msgId); if(el) el.textContent=t;};
   const clearPreview=()=>clearCodeImage(previewId);
   const renderPreview=(value,format)=>renderCodeImage(value,format,previewId);
   const emit=(val,format)=>{if(!val)return;const v=String(val).trim();if(!v)return;const now=Date.now();if(v===last&&now-lastAt<1500)return;last=v;lastAt=now;onCode(v,format);void renderPreview(v,format)};
-  const stop=async()=>{clearInterval(timer);timer=null; if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;} const v=$(videoId); if(v){v.srcObject=null; v.style.display='none';} if(h5){try{await h5.stop(); await h5.clear();}catch(_){} h5=null;} };
+  const setCameraActive=active=>{const camera=$('#'+readerId)?.closest('.scan-camera'),layout=camera?.parentElement;camera?.classList.toggle('is-active',active);layout?.classList.toggle('has-active-camera',active)};
+  const stopNative=()=>{clearInterval(timer);timer=null;clearTimeout(fallbackTimer);fallbackTimer=null;if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}const v=$(videoId);if(v){v.srcObject=null;v.style.display='none';}};
+  const stop=async()=>{scanGeneration++;setCameraActive(false);stopNative();if(h5){const reader=h5;h5=null;try{await reader.stop();await reader.clear();}catch(_){}}};
   const applyFocus=async(track)=>{if(!track)return;try{const modes=track.getCapabilities?.().focusMode||[];const focusMode=modes.includes('continuous')?'continuous':modes.includes('auto')?'auto':null;if(focusMode)await track.applyConstraints({advanced:[{focusMode}]});}catch(_){}};
   const activeTrack=()=>{if(stream)return stream.getVideoTracks()[0]||null;const v=document.querySelector('#'+readerId+' video');return v&&v.srcObject?(v.srcObject.getVideoTracks()[0]||null):null};
   const refocus=()=>{const track=activeTrack();if(track)void applyFocus(track)};
   const setZoom=async(delta)=>{const t=activeTrack();if(!t)return msg('Primero abre la cámara.');const caps=t.getCapabilities?.()||{};if(!caps.zoom)return msg('Este iPhone no ofrece zoom de cámara: mantén 15-25 cm, buena luz o imprime el código más grande.');const min=caps.zoom.min??1,max=caps.zoom.max??1,step=caps.zoom.step??0.2;const s=t.getSettings?.()||{};const base=typeof s.zoom==='number'?s.zoom:min;const z=Math.max(min,Math.min(max,+(base+delta*step).toFixed(2)));try{await t.applyConstraints({advanced:[{zoom:z}]});msg('Zoom x'+z.toFixed(1)+'. Mantén 15-25 cm y buena luz.');}catch(e){msg('Zoom no disponible: '+(e.message||e))}};
-  const start=async()=>{await stop();clearPreview(); const formats=['qr_code','code_128','code_39','code_93','ean_13','ean_8','upc_a','upc_e','itf','codabar','data_matrix','pdf417'];
-    // 1) BarcodeDetector nativo
+  const startHtml5=async(generation)=>{
+    await loadScriptOnce(html5QrcodeURL,()=>Boolean(window.Html5Qrcode),'No se pudo cargar el lector de códigos. Comprueba tu conexión e inténtalo de nuevo.');
+    if(!window.Html5Qrcode)throw new Error('Lector no disponible');
+    if(generation!==scanGeneration)return;
+    h5=new window.Html5Qrcode(readerId);
+    const cams=await window.Html5Qrcode.getCameras();
+    if(generation!==scanGeneration){await h5.clear();h5=null;return;}
+    const camId=(cams&&cams.length?(cams.find(c=>/back|rear|environment/i.test(c.label))||cams[cams.length-1]).id:null);
+    if(!camId)throw new Error('No se encontró cámara');
+    await h5.start({deviceId:{exact:camId}},{fps:12,videoConstraints:{deviceId:{exact:camId},width:{ideal:1920},height:{ideal:1080},advanced:[{focusMode:'continuous'}]}},(txt,result)=>emit(txt,result?.result?.format?.formatName),()=>{});
+    if(generation!==scanGeneration){await stop();return;}
+    setCameraActive(true);
+    const v=document.querySelector('#'+readerId+' video');
+    if(v){v.style.width='100%';v.style.borderRadius='12px';const reader=$('#'+readerId);if(reader)reader.onclick=refocus;const track=activeTrack();if(track)await applyFocus(track);}
+    msg('Lector alternativo activo. Encuadra el código completo; si sigue borroso, usa «Leer código desde foto».');
+  };
+  const start=async()=>{
+    await stop();clearPreview();
+    const generation=scanGeneration,startedAt=Date.now(),formats=['qr_code','code_128','code_39','code_93','ean_13','ean_8','upc_a','upc_e','itf','codabar','data_matrix','pdf417'];
     try{
       if('BarcodeDetector' in window){
         const supported=await (window.BarcodeDetector.getSupportedFormats?window.BarcodeDetector.getSupportedFormats():formats);
+        if(generation!==scanGeneration)return;
         const use=formats.filter(f=>supported.includes(f));
         const det=new window.BarcodeDetector({formats:use.length?use:undefined});
         stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}},audio:false});
-        const v=$(videoId); v.style.display='block'; v.setAttribute('playsinline',''); v.muted=true; v.srcObject=stream; await v.play();
+        if(generation!==scanGeneration){stopNative();return;}
+        const v=$(videoId); v.style.display='block'; v.setAttribute('playsinline',''); v.muted=true; v.srcObject=stream; await v.play();setCameraActive(true);
         const track=stream.getVideoTracks()[0]; await applyFocus(track);
-        // toque para reenfocar (iOS)
         v.onclick=refocus;
-        timer=setInterval(async()=>{try{const codes=await det.detect(v); if(codes&&codes[0]) emit(codes[0].rawValue,codes[0].format);}catch(_){}},400);
-        msg('Cámara activa. Mantén 15-25 cm y buena luz; toca la imagen para reenfocar o usa Zoom +.'); return;
+        timer=setInterval(async()=>{if(generation!==scanGeneration)return;try{const codes=await det.detect(v);if(codes&&codes[0])emit(codes[0].rawValue,codes[0].format);}catch(_){}},400);
+        fallbackTimer=setTimeout(async()=>{
+          fallbackTimer=null;
+          if(generation!==scanGeneration||!stream||lastAt>=startedAt)return;
+          stopNative();msg('No se detectó el código. Probando un lector alternativo…');
+          try{await startHtml5(generation)}catch(e){if(generation===scanGeneration)msg('No se pudo iniciar el lector alternativo ('+(e.message||e)+'). Usa «Leer código desde foto» o escribe el código.');}
+        },5000);
+        msg('Cámara activa. Mantén el ticket completo a la vista; si no lo detecta, probaré otro lector.');
+        return;
       }
-    }catch(_){/* fallback */}
-    // 2) fallback html5-qrcode
+    }catch(_){stopNative();setCameraActive(false);}
+    try{await startHtml5(generation)}catch(e){if(generation===scanGeneration)msg('No se pudo abrir lector ('+(e.message||e)+'). Usa HTTPS/localhost y permiso de cámara, o escribe el código.');}
+  };
+  const scanImage=async file=>{
+    if(!isImageFile(file))throw new Error('Selecciona una imagen válida.');
+    await stop();const generation=scanGeneration;clearPreview();msg('Preparando la imagen del ticket…');
+    const imageFile=await preparePhotoImage(file,msg);
+    await loadScriptOnce(html5QrcodeURL,()=>Boolean(window.Html5Qrcode),'No se pudo cargar el lector de códigos. Comprueba tu conexión e inténtalo de nuevo.');
+    if(generation!==scanGeneration)throw new Error('Lectura de la imagen cancelada.');
+    if(!window.Html5Qrcode)throw new Error('Lector no disponible');
+    const variants=await qrImageVariants(imageFile),reader=new window.Html5Qrcode(readerId);let lastReadError=null;
     try{
-      await loadScriptOnce('https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js');
-      if(!window.Html5Qrcode) throw new Error('Lector no disponible');
-      h5=new window.Html5Qrcode(readerId);
-      const cams=await window.Html5Qrcode.getCameras();
-      const camId=(cams&&cams.length?(cams.find(c=>/back|rear|environment/i.test(c.label))||cams[cams.length-1]).id:null);
-      if(!camId) throw new Error('No se encontró cámara');
-      await h5.start({deviceId:{exact:camId}},{fps:10,qrbox:(vw,vh)=>{const m=Math.floor(Math.min(vw,vh)*0.85); return {width:Math.min(280,m),height:Math.min(200,Math.floor(m*0.72))};},aspectRatio:1.0,videoConstraints:{deviceId:{exact:camId},width:{ideal:1920},height:{ideal:1080},advanced:[{focusMode:'continuous'}]}},(txt,result)=>emit(txt,result?.result?.format?.formatName),()=>{});
-      try{ const v=document.querySelector('#'+readerId+' video'); if(v){ v.style.width='100%'; v.style.borderRadius='12px';const reader=$('#'+readerId);if(reader)reader.onclick=refocus;const track=activeTrack();if(track)await applyFocus(track); } }catch(_){}
-      msg('Cámara activa. Mantén 15-25 cm y buena luz; toca la imagen para reenfocar o usa Zoom +.');
-    }catch(e){ msg('No se pudo abrir lector ('+(e.message||e)+'). Usa HTTPS/localhost y permiso de cámara, o escribe el código.'); }
+      for(const variant of variants){
+        if(generation!==scanGeneration)throw new Error('Lectura de la imagen cancelada.');
+        try{
+          const result=typeof reader.scanFileV2==='function'
+            ?await reader.scanFileV2(variant,false)
+            :{decodedText:await reader.scanFile(variant,false)};
+          const value=String(result?.decodedText||'').trim();
+          if(value){
+            const format=result?.result?.format?.formatName||null;
+            onCode(value,format);void renderPreview(value,format);
+            msg((format==='QR_CODE'?'QR':format?'Código '+format:'Código')+' leído desde foto: '+value);
+            return value;
+          }
+        }catch(error){lastReadError=error;}
+      }
+      throw new Error(lastReadError
+        ?'No se pudo leer el código de la foto. Prueba una imagen compatible, enfocada y con el código completo. Detalle: '+(lastReadError.message||'error de decodificación')
+        :'No se detectó un QR ni un código de barras legible. Prueba una foto más cercana, de frente, con el código completo y buena luz.');
+    }finally{await reader.clear();}
   };
   if(zoomInId){const b=$(zoomInId);if(b)b.onclick=()=>setZoom(1)}
   if(zoomOutId){const b=$(zoomOutId);if(b)b.onclick=()=>setZoom(-1)}
-  return {start,stop,setZoom,clearPreview,renderPreview};
+  return {start,stop,setZoom,clearPreview,renderPreview,scanImage};
 }
 
 const VIEWS={
 async inicio(){const d=await api('/api/dashboard');$('#view').innerHTML=`<div class="grid">${[['Equipos',d.equipment],['Instalados',d.installed],['En almacén',d.warehouse],['En taller',d.repair],['Incidencias abiertas',d.open_incidents],['Bajo mínimo',d.below_min],['Valor libro',money(d.book_value_cents)]].map(x=>`<div class="card"><div>${x[0]}</div><div class="metric">${x[1]}</div></div>`).join('')}</div>`},
 
-async escanear(){const sites=await api('/api/sites');cache.sites=sites;$('#view').innerHTML=`<div class="card"><div id="reader" style="width:100%;max-width:520px"></div><video id="cam" playsinline muted style="display:none;width:100%;max-width:520px;border-radius:12px;background:#111"></video><div class="toolbar"><button type="button" id="startcam">Abrir cámara</button><button type="button" class="secondary" id="stopcam">Detener</button><button type="button" class="secondary" id="zoomout">Zoom -</button><button type="button" class="secondary" id="zoomin">Zoom +</button></div><form id="scanform"><label>Código QR o barras<input id="code" required placeholder="Escanea o escribe"></label><figure id="scan-preview" class="scan-preview" hidden><figcaption>Vista previa del código leído</figcaption><img alt="Imagen del código leído"></figure><label>Estado destino<select id="status"><option>IN_WAREHOUSE</option><option>INSTALLED</option><option>IN_REPAIR</option></select></label><label>Sede<select id="site">${sites.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label><button>Registrar escaneo</button></form><p id="scanmsg">Soporta QR, Code128, Code39, EAN-13/8, UPC-A/E, ITF, Codabar, DataMatrix (según navegador/dispositivo). También puedes teclear.</p></div>`;
+async escanear(){const sites=await api('/api/sites');cache.sites=sites;$('#view').innerHTML=`<div class="card"><div id="reader" style="width:100%;max-width:520px"></div><video id="cam" playsinline muted style="display:none;width:100%;max-width:520px;border-radius:12px;background:#111"></video><div class="toolbar"><button type="button" id="startcam">Abrir cámara</button><button type="button" class="secondary" id="stopcam">Detener</button><button type="button" class="secondary" id="zoomout">Zoom -</button><button type="button" class="secondary" id="zoomin">Zoom +</button></div><form id="scanform"><label>Código QR o barras<input id="code" required placeholder="Escanea o escribe"></label><figure id="scan-preview" class="scan-preview" hidden><figcaption>Vista previa del código leído</figcaption><img alt="Imagen del código leído"></figure><label>Estado destino<select id="status"><option>IN_WAREHOUSE</option><option>INSTALLED</option><option>IN_REPAIR</option></select></label><label>Sede<select id="site">${sites.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label><button>Registrar escaneo</button></form><p id="scanmsg" role="status" aria-live="polite">Soporta QR, Code128, Code39, EAN-13/8, UPC-A/E, ITF, Codabar, DataMatrix (según navegador/dispositivo). También puedes teclear.</p></div>`;
+  $('#reader').closest('.card').classList.add('scan-workflow-card');
+  $('#scanform').classList.add('scan-form');
+  $('#scanmsg').classList.add('scan-help');
+  $('#scanmsg').textContent='Lee imágenes JPG, PNG, WebP, AVIF, GIF, BMP, SVG, TIFF y HEIC/HEIF (algunos formatos dependen del navegador). Para un código pequeño o impreso en un ticket, usa «Leer código desde foto». También puedes escribirlo.';
   positionPreviewBesideScanner('#reader','#cam','#startcam','#scan-preview','#scanform');
+  $('#reader').closest('.scan-preview-layout').after($('#scanmsg'));
   const scanner=createScanner({readerId:'reader',videoId:'cam',msgId:'#scanmsg',previewId:'#scan-preview',zoomInId:'#zoomin',zoomOutId:'#zoomout',onCode:(val)=>{ $('#code').value=val; const m=$('#scanmsg'); if(m) m.textContent='Leído: '+val; }});
+  const photoLabel=document.createElement('label'),photoInput=document.createElement('input');
+  photoLabel.className='scan-image-control';photoLabel.append('Leer código desde foto');
+  photoInput.type='file';photoInput.id='scan-image';photoInput.accept='image/*,.heic,.heif,.tif,.tiff,.avif,.webp,.bmp,.gif,.svg';photoLabel.append(photoInput);
+  $('#startcam').parentElement.append(photoLabel);
+  photoInput.onchange=async()=>{const file=photoInput.files?.[0];if(!file)return;photoInput.disabled=true;try{await scanner.scanImage(file)}catch(error){$('#scanmsg').textContent=error.message||'No se pudo leer la imagen.'}finally{photoInput.value='';photoInput.disabled=false}};
   $('#code').onchange=()=>scanner.renderPreview($('#code').value,'code128');
   stopScan=async()=>{await scanner.stop();scanner.clearPreview()}; $('#startcam').onclick=scanner.start; $('#stopcam').onclick=scanner.stop;
   $('#scanform').onsubmit=async e=>{e.preventDefault();const code=$('#code').value.trim(); if(!code){$('#scanmsg').textContent='Escribe o escanea un código.';return;} const item={code,status:$('#status').value,site_id:$('#site').value,client_event_id:uid()}; try{const d=await api('/api/scan',{method:'POST',body:JSON.stringify(item)}); $('#scanmsg').textContent=d.duplicate?'Ya estaba registrado, no se duplicó.':d.out_of_radius?'Registrado fuera de radio, queda marcado.':'Escaneo registrado.'; $('#code').value=''; $('#code').focus(); }catch(err){ if(!navigator.onLine){const q=queue(); q.push(item); setQueue(q); $('#scanmsg').textContent='Sin conexión: quedó en cola offline.';} else $('#scanmsg').textContent=err.message; }}; 
@@ -162,8 +362,12 @@ $('#view').innerHTML=`<div class="toolbar"><label>Importar CSV<input type="file"
 <form id="new" class="equipment-form"><input type="hidden" name="id" id="eq-id"><label>Código<input name="code" id="eq-code" required placeholder="Escanea, genera o escribe"></label><figure id="eq-code-preview" class="scan-preview" hidden><figcaption>Vista previa del código leído</figcaption><img alt="Imagen del código leído"></figure><label>Serie<input name="serial" id="eq-serial" placeholder="Escanea o escribe (opcional)"></label><label>Modelo<select name="product_id" id="eq-product" required>${products.map(p=>`<option value="${p.id}" data-sku="${esc(p.sku)}">${esc(p.sku)} · ${esc(p.name)}</option>`).join('')}</select></label><label>Sede<select name="site_id" id="eq-site" required>${sites.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label><label>Sububicación<select name="sublocation_id" id="eq-sub" required></select></label><label>Estado<select name="status" id="eq-status"><option>IN_WAREHOUSE</option><option>INSTALLED</option><option>IN_REPAIR</option><option>RETIRED</option></select></label><label>Cliente (código obligatorio)<div class="scanrow"><input name="client_code" id="eq-client-code" required placeholder="Ej. CLI-001 o CLI-000 (depósito)" autocomplete="off"><button type="button" class="secondary" id="eq-client-pick">Buscar cliente</button></div><span id="eq-client-info" class="hint"></span></label><label>Responsable (código)<div class="scanrow"><input name="responsible_code" id="eq-responsible-code" placeholder="Ej. RESP-001 (opcional)" autocomplete="off"><button type="button" class="secondary" id="eq-responsible-pick">Buscar responsable</button></div><span id="eq-responsible-info" class="hint"></span></label><label>Notas<textarea name="notes" id="eq-notes"></textarea></label><label>Valor libro (centavos)<input name="book_value_cents" id="eq-value" type="number" min="0" value="0"></label><p id="eq-form-error" class="warn" role="alert"></p><div class="toolbar"><button type="submit" id="eq-save">Crear equipo</button><button type="button" class="secondary" id="eq-cancel" hidden>Cancelar edición</button></div></form><br>${table(rows,[['code','Código'],['serial','Serie'],['product_name','Modelo'],['site_name','Sede'],['sublocation_name','Sububicación'],['status','Estado'],['client_code','Cód. cliente'],['client_name','Cliente'],['responsible_code','Cód. responsable'],['responsible','Responsable'],['book_value_cents','Valor libro']],equipmentActions)}`;
 const form=$('#new');
 form.classList.remove('card');
+for(const [id,className] of [['eq-code','eq-field-code'],['eq-serial','eq-field-serial'],['eq-product','eq-field-model'],['eq-site','eq-field-site'],['eq-sub','eq-field-sublocation'],['eq-status','eq-field-status'],['eq-client-code','eq-field-client'],['eq-responsible-code','eq-field-responsible'],['eq-notes','eq-field-notes'],['eq-value','eq-field-value']])form.querySelector('#'+id)?.closest('label')?.classList.add(className);
 positionPreviewBesideScanner('#eq-reader','#eq-cam','#eq-startcam','#eq-code-preview','#eq-scanmsg');
-form.prepend($('#eq-reader').closest('.card'));
+const scannerCard=$('#eq-reader').closest('.card');
+scannerCard.classList.add('equipment-scanner-card');
+$('#eq-scanmsg').classList.add('scan-help');
+form.prepend(scannerCard);
 $('#equipment-form-content').replaceChildren(form);
   const scanner=createScanner({readerId:'eq-reader',videoId:'eq-cam',msgId:'#eq-scanmsg',previewId:'#eq-code-preview',zoomInId:'#eq-zoomin',zoomOutId:'#eq-zoomout',onCode:(val)=>{
     if($('#equipment-form-modal').hidden){resetForm();openEquipmentForm()}
