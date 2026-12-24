@@ -26,6 +26,8 @@ Para equipos en almacén/taller/baja (sin cliente asignado) existe el cliente in
 
 En **Equipos**, **Nuevo equipo** y **Editar** abren un modal con el formulario; al editar se puede guardar con `PUT /api/equipment/{id}` o cancelar sin que la página se desplace. **Borrar** usa `DELETE /api/equipment/{id}` (solo ADMIN; si el equipo tiene movimientos/historial la BD lo impide y se muestra el aviso). El rol `LECTURA` no ve estas acciones.
 
+Los **Movimientos** se generan automáticamente al pulsar **Registrar escaneo** en **Escanear**; no se crean manualmente desde un formulario.
+
 ## Matriz de paridad Python vs Go
 
 | Función | Python | Go primera entrega |

@@ -1,6 +1,8 @@
 package app
 
 import (
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -49,5 +51,16 @@ func TestEquipmentDuplicateMessage(t *testing.T) {
 	}
 	if got := equipmentDuplicateMessage("ABC", " abc ", "", ""); got == "" {
 		t.Fatal("código y serie iguales no detectados")
+	}
+}
+
+func TestScanRequestAcceptsClientJSON(t *testing.T) {
+	req := httptest.NewRequest("POST", "/api/scan", strings.NewReader(`{"code":"EQ-1","status":"INSTALLED","site_id":"site-1","client_event_id":"event-1"}`))
+	var in scanRequest
+	if err := body(req, &in); err != nil {
+		t.Fatalf("decode scan request: %v", err)
+	}
+	if in.Code != "EQ-1" || in.Status != "INSTALLED" || in.SiteID != "site-1" || in.ClientEventID != "event-1" {
+		t.Fatalf("unexpected decoded scan request: %+v", in)
 	}
 }

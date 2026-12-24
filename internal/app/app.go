@@ -683,11 +683,20 @@ func DistanceM(lat1, lng1, lat2, lng2 float64) float64 {
 	h := math.Sin((lat2-lat1)*p/2)*math.Sin((lat2-lat1)*p/2) + math.Cos(lat1*p)*math.Cos(lat2*p)*math.Sin((lng2-lng1)*p/2)*math.Sin((lng2-lng1)*p/2)
 	return 12742000 * math.Asin(math.Sqrt(h))
 }
+
+type scanRequest struct {
+	Code          string   `json:"code"`
+	Status        string   `json:"status"`
+	SiteID        string   `json:"site_id"`
+	SublocationID string   `json:"sublocation_id"`
+	ClientEventID string   `json:"client_event_id"`
+	Notes         string   `json:"notes"`
+	Lat           *float64 `json:"lat"`
+	Lng           *float64 `json:"lng"`
+}
+
 func (a *App) scan(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Code, Status, SiteID, SublocationID, ClientEventID, Notes string
-		Lat, Lng                                                  *float64
-	}
+	var in scanRequest
 	if e := body(r, &in); e != nil {
 		err(w, 400, "JSON inválido")
 		return
