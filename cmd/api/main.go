@@ -27,7 +27,10 @@ func main() {
 	}
 	mux := http.NewServeMux()
 	a.Routes(mux)
-	mux.Handle("/", http.FileServer(http.FS(web.Files)))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		http.FileServer(http.FS(web.Files)).ServeHTTP(w, r)
+	})
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8082"

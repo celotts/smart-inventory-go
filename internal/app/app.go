@@ -63,7 +63,7 @@ func (a *App) Routes(mux *http.ServeMux) {
 	mux.Handle("GET /api/equipment/export.csv", a.auth(http.HandlerFunc(a.exportCSV)))
 	mux.Handle("GET /api/equipment/template.csv", a.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/csv")
-		io.WriteString(w, "codigo,serie,modelo_sku,sede,sububicacion,estado,responsable,cliente,valor_libro\nEQ-001,SERIE1,CAM-01,Matriz,Almacén,IN_WAREHOUSE,,Cliente,1500.00\n")
+		io.WriteString(w, "codigo,serie,modelo_sku,sede,sububicacion,estado,codigo_responsable,codigo_cliente,valor_libro\nEQ-001,SERIE1,CAM-01,Matriz,Almacén,IN_WAREHOUSE,,CLI-000,1500.00\n")
 	})))
 	mux.Handle("POST /api/counts", a.auth(http.HandlerFunc(a.createCount)))
 	mux.Handle("GET /api/counts", a.auth(http.HandlerFunc(a.listCounts)))
@@ -75,7 +75,9 @@ func (a *App) Routes(mux *http.ServeMux) {
 	mux.Handle("GET /api/ai/status", a.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		write(w, 200, map[string]any{"enabled": a.AIOn, "message": "IA apagada por defecto; el inventario funciona sin IA"})
 	})))
-	for _, res := range []string{"users", "sites", "sublocations", "products", "equipment", "incidents"} {
+	mux.Handle("GET /api/clients/lookup", a.auth(http.HandlerFunc(a.clientLookup)))
+	mux.Handle("GET /api/responsibles/lookup", a.auth(http.HandlerFunc(a.responsibleLookup)))
+	for _, res := range []string{"users", "sites", "sublocations", "products", "clients", "responsibles", "equipment", "incidents"} {
 		res := res
 		mux.Handle("GET /api/"+res, a.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { a.list(w, r, res) })))
 		mux.Handle("POST /api/"+res, a.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { a.create(w, r, res) })))
@@ -224,7 +226,9 @@ func (a *App) list(w http.ResponseWriter, r *http.Request, res string) {
 		"sites":        `SELECT * FROM sites ORDER BY name`,
 		"sublocations": `SELECT s.*,si.name site_name FROM sublocations s JOIN sites si ON si.id=s.site_id ORDER BY si.name,s.name`,
 		"products":     `SELECT * FROM products ORDER BY name`,
-		"equipment":    `SELECT e.*,p.name product_name,p.sku,si.name site_name,sub.name sublocation_name FROM equipment e LEFT JOIN products p ON p.id=e.product_id LEFT JOIN sites si ON si.id=e.site_id LEFT JOIN sublocations sub ON sub.id=e.sublocation_id ORDER BY e.created_at,e.code LIMIT 1000`,
+		"clients":       `SELECT * FROM clients ORDER BY code`,
+		"responsibles":  `SELECT * FROM responsibles ORDER BY code`,
+		"equipment":     `SELECT e.*,p.name product_name,p.sku,si.name site_name,sub.name sublocation_name,coalesce(c.name,e.client_name) client_name,coalesce(r.name,e.responsible) responsible FROM equipment e LEFT JOIN products p ON p.id=e.product_id LEFT JOIN sites si ON si.id=e.site_id LEFT JOIN sublocations sub ON sub.id=e.sublocation_id LEFT JOIN clients c ON c.code=e.client_code LEFT JOIN responsibles r ON r.code=e.responsible_code ORDER BY e.created_at,e.code LIMIT 1000`,
 		"incidents":    `SELECT i.*,e.code equipment_code FROM incidents i LEFT JOIN equipment e ON e.id=i.equipment_id ORDER BY i.created_at DESC LIMIT 500`,
 	}[res]
 	out, e := rows(r.Context(), a, q)
@@ -238,7 +242,9 @@ func (a *App) list(w http.ResponseWriter, r *http.Request, res string) {
 var fields = map[string][]string{
 	"users": {"email", "name", "role", "active"}, "sites": {"name", "address", "city", "lat", "lng", "radius_m", "active"},
 	"sublocations": {"site_id", "name"}, "products": {"sku", "name", "brand", "category", "min_stock", "book_value_cents"},
-	"equipment": {"code", "serial", "product_id", "site_id", "sublocation_id", "status", "responsible", "client_name", "notes", "book_value_cents"},
+	"clients": {"code", "name", "phone", "email", "active"},
+	"responsibles": {"code", "name", "phone", "email", "active"},
+	"equipment": {"code", "serial", "product_id", "site_id", "sublocation_id", "status", "responsible_code", "responsible", "client_code", "client_name", "notes", "book_value_cents"},
 	"incidents": {"equipment_id", "title", "description", "severity", "status", "assigned_to"},
 }
 
@@ -280,6 +286,28 @@ func (a *App) create(w http.ResponseWriter, r *http.Request, res string) {
 			err(w, 400, "El código del equipo es obligatorio")
 			return
 		}
+		status := strOr(in["status"], "IN_WAREHOUSE")
+		if !validEquipmentStatus(status) {
+			err(w, 400, "Estado inválido")
+			return
+		}
+		in["status"] = status
+		if e := a.resolveEquipmentCatalog(r.Context(), in); e != nil {
+			err(w, 400, e.Error())
+			return
+		}
+		cc, cn, ce := a.resolveClient(r.Context(), strOr(in["client_code"], ""), status)
+		if ce != nil {
+			err(w, 400, ce.Error())
+			return
+		}
+		in["client_code"], in["client_name"] = cc, cn
+		rc, rn, re := a.resolveResponsible(r.Context(), strOr(in["responsible_code"], ""))
+		if re != nil {
+			err(w, 400, re.Error())
+			return
+		}
+		in["responsible_code"], in["responsible"] = nullStr(rc), rn
 		msg, e := a.checkEquipmentDuplicate(r.Context(), code, serial, "")
 		if e != nil {
 			err(w, 500, "No se pudo verificar si el equipo ya existe")
@@ -346,18 +374,123 @@ func strOr(v any, d string) string {
 	}
 	return d
 }
+
+// resolveEquipmentCatalog exige modelo, sede y sububicación registrados en la BD,
+// y verifica que la sububicación pertenezca a la sede elegida.
+func (a *App) resolveEquipmentCatalog(ctx context.Context, in map[string]any) error {
+	pid := strings.TrimSpace(strOr(in["product_id"], ""))
+	sid := strings.TrimSpace(strOr(in["site_id"], ""))
+	sub := strings.TrimSpace(strOr(in["sublocation_id"], ""))
+	if pid == "" || sid == "" || sub == "" {
+		return fmt.Errorf("modelo, sede y sububicación son obligatorios")
+	}
+	var dbProduct, dbSite, dbSub string
+	if e := a.Pool.QueryRow(ctx, `SELECT id::text FROM products WHERE id=$1`, pid).Scan(&dbProduct); e != nil {
+		return fmt.Errorf("modelo no registrado")
+	}
+	if e := a.Pool.QueryRow(ctx, `SELECT id::text FROM sites WHERE id=$1`, sid).Scan(&dbSite); e != nil {
+		return fmt.Errorf("sede no registrada")
+	}
+	var subSite string
+	if e := a.Pool.QueryRow(ctx, `SELECT id::text,site_id::text FROM sublocations WHERE id=$1`, sub).Scan(&dbSub, &subSite); e != nil {
+		return fmt.Errorf("sububicación no registrada")
+	}
+	if subSite != dbSite {
+		return fmt.Errorf("la sububicación no pertenece a la sede seleccionada")
+	}
+	in["product_id"], in["site_id"], in["sublocation_id"] = dbProduct, dbSite, dbSub
+	return nil
+}
+
+// resolveClient exige un código registrado y devuelve los datos del cliente desde la BD.
+// El depósito interno (is_internal) solo es válido para equipos no instalados.
+func (a *App) resolveClient(ctx context.Context, code, status string) (dbCode, name string, e error) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return "", "", fmt.Errorf("el código de cliente es obligatorio")
+	}
+	var internal bool
+	e = a.Pool.QueryRow(ctx, `SELECT code,name,is_internal FROM clients WHERE lower(code)=lower($1) AND active`, code).Scan(&dbCode, &name, &internal)
+	if errors.Is(e, pgx.ErrNoRows) {
+		return "", "", fmt.Errorf("código de cliente no registrado: %s", code)
+	}
+	if e != nil {
+		return "", "", fmt.Errorf("no se pudo verificar el cliente")
+	}
+	if internal && status == "INSTALLED" {
+		return "", "", fmt.Errorf("un equipo instalado debe tener un cliente real, no el depósito interno")
+	}
+	return dbCode, name, nil
+}
+
+// resolveResponsible valida el código contra la tabla de responsables si se proporciona.
+// Vacío significa equipo sin responsable asignado; nunca se guarda texto libre.
+func (a *App) resolveResponsible(ctx context.Context, code string) (dbCode, name string, e error) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return "", "", nil
+	}
+	e = a.Pool.QueryRow(ctx, `SELECT code,name FROM responsibles WHERE lower(code)=lower($1) AND active`, code).Scan(&dbCode, &name)
+	if errors.Is(e, pgx.ErrNoRows) {
+		return "", "", fmt.Errorf("código de responsable no registrado: %s", code)
+	}
+	if e != nil {
+		return "", "", fmt.Errorf("no se pudo verificar el responsable")
+	}
+	return dbCode, name, nil
+}
+
+func validEquipmentStatus(s string) bool {
+	return map[string]bool{"IN_WAREHOUSE": true, "INSTALLED": true, "IN_REPAIR": true, "RETIRED": true}[s]
+}
+
+func (a *App) catalogLookup(table, cols, label string, w http.ResponseWriter, r *http.Request) {
+	code := strings.TrimSpace(r.URL.Query().Get("code"))
+	if code == "" {
+		err(w, 400, "Indica el código de "+label)
+		return
+	}
+	out, e := rows(r.Context(), a, fmt.Sprintf(`SELECT %s FROM %s WHERE lower(code)=lower($1) AND active`, cols, table), code)
+	if e != nil {
+		err(w, 500, "No se pudo consultar "+label)
+		return
+	}
+	if len(out) == 0 {
+		err(w, 404, "Código de "+label+" no registrado: "+code)
+		return
+	}
+	write(w, 200, out[0])
+}
+
+func (a *App) clientLookup(w http.ResponseWriter, r *http.Request) {
+	a.catalogLookup("clients", "code,name,phone,email,active,is_internal", "cliente", w, r)
+}
+
+func (a *App) responsibleLookup(w http.ResponseWriter, r *http.Request) {
+	a.catalogLookup("responsibles", "code,name,phone,email,active", "responsable", w, r)
+}
 func (a *App) insert(w http.ResponseWriter, r *http.Request, res string, cols []string, in map[string]any) {
+	use := []string{}
+	for _, c := range cols {
+		if _, ok := in[c]; ok {
+			use = append(use, c)
+		}
+	}
+	if len(use) == 0 {
+		err(w, 400, "Nada que guardar")
+		return
+	}
 	ph, args := []string{}, []any{}
-	for i, c := range cols {
+	for i, c := range use {
 		ph = append(ph, "$"+strconv.Itoa(i+1))
 		v := in[c]
-		if s, ok := v.(string); ok && s == "" && strings.HasSuffix(c, "_id") {
+		if s, ok := v.(string); ok && s == "" && (strings.HasSuffix(c, "_id") || c == "client_code" || c == "responsible_code") {
 			v = nil
 		}
 		args = append(args, v)
 	}
 	var id string
-	e := a.Pool.QueryRow(r.Context(), fmt.Sprintf(`INSERT INTO %s(%s) VALUES(%s) RETURNING id::text`, res, strings.Join(cols, ","), strings.Join(ph, ",")), args...).Scan(&id)
+	e := a.Pool.QueryRow(r.Context(), fmt.Sprintf(`INSERT INTO %s(%s) VALUES(%s) RETURNING id::text`, res, strings.Join(use, ","), strings.Join(ph, ",")), args...).Scan(&id)
 	if e != nil {
 		err(w, 400, "No se pudo guardar: revisa datos únicos y referencias")
 		return
@@ -376,11 +509,50 @@ func (a *App) update(w http.ResponseWriter, r *http.Request, res string) {
 		return
 	}
 	if res == "equipment" {
-		var code, serial string
-		if e := a.Pool.QueryRow(r.Context(), `SELECT code,coalesce(serial,'') FROM equipment WHERE id=$1`, r.PathValue("id")).Scan(&code, &serial); e != nil {
+		var code, serial, cc, rc, status, pid, sid, sub string
+		if e := a.Pool.QueryRow(r.Context(), `SELECT code,coalesce(serial,''),coalesce(client_code,''),coalesce(responsible_code,''),status,coalesce(product_id::text,''),coalesce(site_id::text,''),coalesce(sublocation_id::text,'') FROM equipment WHERE id=$1`, r.PathValue("id")).Scan(&code, &serial, &cc, &rc, &status, &pid, &sid, &sub); e != nil {
 			err(w, 404, "No encontrado")
 			return
 		}
+		if v, ok := in["product_id"]; ok {
+			pid = strOr(v, "")
+		}
+		if v, ok := in["site_id"]; ok {
+			sid = strOr(v, "")
+		}
+		if v, ok := in["sublocation_id"]; ok {
+			sub = strOr(v, "")
+		}
+		in["product_id"], in["site_id"], in["sublocation_id"] = pid, sid, sub
+		if e := a.resolveEquipmentCatalog(r.Context(), in); e != nil {
+			err(w, 400, e.Error())
+			return
+		}
+		if v, ok := in["client_code"]; ok {
+			cc = strOr(v, "")
+		}
+		if v, ok := in["status"]; ok {
+			status = strOr(v, "")
+		}
+		if !validEquipmentStatus(status) {
+			err(w, 400, "Estado inválido")
+			return
+		}
+		newCode, newName, ce := a.resolveClient(r.Context(), cc, status)
+		if ce != nil {
+			err(w, 400, ce.Error())
+			return
+		}
+		in["client_code"], in["client_name"] = newCode, newName
+		if v, ok := in["responsible_code"]; ok {
+			rc = strOr(v, "")
+		}
+		newRC, newRN, re := a.resolveResponsible(r.Context(), rc)
+		if re != nil {
+			err(w, 400, re.Error())
+			return
+		}
+		in["responsible_code"], in["responsible"] = nullStr(newRC), newRN
 		if v, ok := in["code"]; ok {
 			code = strings.TrimSpace(strOr(v, ""))
 			in["code"] = code
@@ -406,6 +578,9 @@ func (a *App) update(w http.ResponseWriter, r *http.Request, res string) {
 	sets, args := []string{}, []any{}
 	for _, c := range fields[res] {
 		if v, ok := in[c]; ok {
+			if s, ok := v.(string); ok && s == "" && (strings.HasSuffix(c, "_id") || c == "client_code" || c == "responsible_code") {
+				v = nil
+			}
 			args = append(args, v)
 			sets = append(sets, fmt.Sprintf("%s=$%d", c, len(args)))
 		}
@@ -419,6 +594,16 @@ func (a *App) update(w http.ResponseWriter, r *http.Request, res string) {
 	if e != nil || ct.RowsAffected() == 0 {
 		err(w, 404, "No encontrado")
 		return
+	}
+	if res == "clients" {
+		if name, ok := in["name"]; ok {
+			a.Pool.Exec(r.Context(), `UPDATE equipment SET client_name=$1 WHERE client_code=(SELECT code FROM clients WHERE id=$2)`, name, r.PathValue("id"))
+		}
+	}
+	if res == "responsibles" {
+		if name, ok := in["name"]; ok {
+			a.Pool.Exec(r.Context(), `UPDATE equipment SET responsible=$1 WHERE responsible_code=(SELECT code FROM responsibles WHERE id=$2)`, name, r.PathValue("id"))
+		}
 	}
 	a.audit(r, user(r), res+"_actualizado", r.PathValue("id"))
 	write(w, 200, map[string]any{"ok": true})
@@ -716,12 +901,30 @@ func (a *App) importCSV(w http.ResponseWriter, r *http.Request) {
 	errs, ok := []string{}, 0
 	seen := map[string]int{}
 	for ln, rec := range recs[1:] {
-		code, sku, site := get(rec, "codigo"), get(rec, "modelo_sku"), get(rec, "sede")
-		var pid, sid sql.NullString
-		a.Pool.QueryRow(r.Context(), `SELECT id::text FROM products WHERE sku=$1`, sku).Scan(&pid)
-		a.Pool.QueryRow(r.Context(), `SELECT id::text FROM sites WHERE name=$1`, site).Scan(&sid)
-		if code == "" || !pid.Valid || !sid.Valid {
-			errs = append(errs, fmt.Sprintf("Línea %d: falta código o modelo/sede no existe (no se inventa)", ln+2))
+		code, sku, site, subName := get(rec, "codigo"), get(rec, "modelo_sku"), get(rec, "sede"), get(rec, "sububicacion")
+		var pid, sid, sub sql.NullString
+		a.Pool.QueryRow(r.Context(), `SELECT id::text FROM products WHERE lower(sku)=lower($1)`, sku).Scan(&pid)
+		a.Pool.QueryRow(r.Context(), `SELECT id::text FROM sites WHERE lower(name)=lower($1)`, site).Scan(&sid)
+		if sid.Valid {
+			a.Pool.QueryRow(r.Context(), `SELECT id::text FROM sublocations WHERE lower(name)=lower($1) AND site_id=$2`, subName, sid.String).Scan(&sub)
+		}
+		if code == "" || !pid.Valid || !sid.Valid || !sub.Valid {
+			errs = append(errs, fmt.Sprintf("Línea %d: falta código o modelo/sede/sububicación no existe en la sede (no se inventa)", ln+2))
+			continue
+		}
+		estado := strOr(get(rec, "estado"), "IN_WAREHOUSE")
+		cc, cn, ce := a.resolveClient(r.Context(), get(rec, "codigo_cliente"), estado)
+		if ce != nil {
+			errs = append(errs, fmt.Sprintf("Línea %d: %s", ln+2, ce))
+			continue
+		}
+		if !validEquipmentStatus(estado) {
+			errs = append(errs, fmt.Sprintf("Línea %d: estado inválido", ln+2))
+			continue
+		}
+		rc, rn, re := a.resolveResponsible(r.Context(), get(rec, "codigo_responsable"))
+		if re != nil {
+			errs = append(errs, fmt.Sprintf("Línea %d: %s", ln+2, re))
 			continue
 		}
 		serial := get(rec, "serie")
@@ -758,7 +961,7 @@ func (a *App) importCSV(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		val, _ := strconv.ParseFloat(strings.ReplaceAll(get(rec, "valor_libro"), ",", ""), 64)
-		_, e := a.Pool.Exec(r.Context(), `INSERT INTO equipment(code,serial,product_id,site_id,status,responsible,client_name,book_value_cents) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, code, serial, pid.String, sid.String, strOr(get(rec, "estado"), "IN_WAREHOUSE"), get(rec, "responsable"), get(rec, "cliente"), int64(val*100))
+		_, e := a.Pool.Exec(r.Context(), `INSERT INTO equipment(code,serial,product_id,site_id,sublocation_id,status,responsible_code,responsible,client_name,client_code,book_value_cents) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, code, serial, pid.String, sid.String, sub.String, estado, nullStr(rc), rn, cn, cc, int64(val*100))
 		if e != nil {
 			errs = append(errs, fmt.Sprintf("Línea %d: código o serie duplicado, o dato inválido", ln+2))
 		} else {
@@ -769,11 +972,11 @@ func (a *App) importCSV(w http.ResponseWriter, r *http.Request) {
 	write(w, 200, map[string]any{"confirm": confirm, "ok": ok, "errors": errs})
 }
 func (a *App) exportCSV(w http.ResponseWriter, r *http.Request) {
-	out, _ := rows(r.Context(), a, `SELECT e.code,e.serial,p.sku,si.name sede,sub.name sububicacion,e.status,e.responsible,e.client_name,e.book_value_cents FROM equipment e LEFT JOIN products p ON p.id=e.product_id LEFT JOIN sites si ON si.id=e.site_id LEFT JOIN sublocations sub ON sub.id=e.sublocation_id ORDER BY e.code`)
+	out, _ := rows(r.Context(), a, `SELECT e.code,coalesce(e.serial,'') serial,coalesce(p.sku,'') sku,coalesce(si.name,'') sede,coalesce(sub.name,'') sububicacion,e.status,coalesce(e.responsible_code,'') responsible_code,coalesce(e.responsible,'') responsible,coalesce(e.client_name,'') client_name,coalesce(e.client_code,'') client_code,e.book_value_cents FROM equipment e LEFT JOIN products p ON p.id=e.product_id LEFT JOIN sites si ON si.id=e.site_id LEFT JOIN sublocations sub ON sub.id=e.sublocation_id ORDER BY e.code`)
 	w.Header().Set("Content-Type", "text/csv")
 	cw := csv.NewWriter(w)
-	cw.Write([]string{"codigo", "serie", "modelo_sku", "sede", "sububicacion", "estado", "responsable", "cliente", "valor_libro_centavos"})
-	keys := []string{"code", "serial", "sku", "sede", "sububicacion", "status", "responsible", "client_name", "book_value_cents"}
+	cw.Write([]string{"codigo", "serie", "modelo_sku", "sede", "sububicacion", "estado", "codigo_responsable", "responsable", "cliente", "codigo_cliente", "valor_libro_centavos"})
+	keys := []string{"code", "serial", "sku", "sede", "sububicacion", "status", "responsible_code", "responsible", "client_name", "client_code", "book_value_cents"}
 	for _, m := range out {
 		rec := []string{}
 		for _, k := range keys {

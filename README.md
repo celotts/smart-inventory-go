@@ -2,16 +2,29 @@
 
 Versión Go de Smart-Inventory, creada aparte sin tocar la versión Python en `~/develop/python/smart-inventory`.
 
-## Levantar
+## Levantar con Docker
 
 ```bash
-cd ~/develop/go/smart-inventory
-make up
+cp .env.example .env   # opcional: ajustar secretos y puertos
+make up                # docker compose up --build -d
 ```
 
-Abrir http://localhost:8082
+Abrir http://localhost:8082. Healthcheck: `http://localhost:8082/health`.
+Postgres expuesto en `localhost:5435` (datos persistentes en el volumen `pgdata`).
+
+Comandos: `make ps`, `make logs`, `make down`, `make test`. Para borrar también la base: `docker compose -f deployments/docker-compose.yml down -v`.
+
+Imagen: `docker build -f deployments/Dockerfile.api -t smart-inventory-go .`
 
 Demo local: `admin@demo.local` / `Demo1234!` y `operador@demo.local` / `Demo1234!`. Cambiar antes de cualquier cliente y apagar `SEED_DEMO`.
+
+## Clientes y depósito
+
+Todo equipo exige un `client_code` registrado en **Catálogo → Cliente**; el formulario «Nuevo equipo» solo acepta el código, lo busca en la BD (`GET /api/clients/lookup`) y muestra los datos del cliente. No se permiten nombres libres ni códigos inexistentes.
+
+Para equipos en almacén/taller/baja (sin cliente asignado) existe el cliente interno reservado `CLI-000` · «Depósito interno», precargado por defecto cuando el estado es `IN_WAREHOUSE`. La API rechaza `INSTALLED` con `CLI-000`: para instalar, cambia a un cliente real (también puedes abrir «Buscar cliente»). El modal muestra el depósito marcado como «Depósito».
+
+En **Equipos**, **Nuevo equipo** y **Editar** abren un modal con el formulario; al editar se puede guardar con `PUT /api/equipment/{id}` o cancelar sin que la página se desplace. **Borrar** usa `DELETE /api/equipment/{id}` (solo ADMIN; si el equipo tiene movimientos/historial la BD lo impide y se muestra el aviso). El rol `LECTURA` no ve estas acciones.
 
 ## Matriz de paridad Python vs Go
 
@@ -41,7 +54,7 @@ Demo local: `admin@demo.local` / `Demo1234!` y `operador@demo.local` / `Demo1234
 Repo local inicializado si se copió con `.git`. GitHub no se crea sin confirmar público o privado:
 
 ```bash
-cd ~/develop/go/smart-inventory
+cd ~/develop/go/smart-inventory-go
 gh repo create smart-inventory-go --private --source=. --remote=origin --push
 ```
 

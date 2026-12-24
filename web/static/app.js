@@ -9,10 +9,48 @@ $('#login-form').onsubmit=async e=>{e.preventDefault();try{const d=await fetch('
 $('#logout').onclick=()=>{token='';localStorage.removeItem('si_token');location.reload()};
 function show(){$('#login').hidden=true;$('#shell').hidden=false;$('#nav').innerHTML=NAV.map(([k,v])=>`<button data-v="${k}">${v}</button>`).join('');document.querySelectorAll('#nav button').forEach(b=>b.onclick=()=>go(b.dataset.v));setQueue(queue());syncQueue();go('inicio')}
 let stopScan=async()=>{};
-async function go(v){try{await stopScan()}catch{};stopScan=async()=>{};document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('active',b.dataset.v===v));$('#title').textContent=NAV.find(x=>x[0]===v)[1];try{await VIEWS[v]()}catch(e){$('#view').innerHTML=`<div class="card">${esc(e.message)}</div>`}}
-function table(rows,cols){if(!rows.length)return '<div class="card empty">Sin datos todavía. Crea el primero con el formulario.</div>';return `<div class="tablewrap"><table><thead><tr>${cols.map(c=>`<th>${c[1]}</th>`).join('')}</tr></thead><tbody>${rows.map(r=>`<tr>${cols.map(c=>`<td data-label="${c[1]}">${esc(r[c[0]]??'')}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`}
+async function go(v){try{await stopScan()}catch{};stopScan=async()=>{};document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('active',b.dataset.v===v));$('#view').classList.toggle('equipment-view',v==='equipos');$('#title').textContent=NAV.find(x=>x[0]===v)[1];try{await VIEWS[v]()}catch(e){$('#view').innerHTML=`<div class="card">${esc(e.message)}</div>`}}
+function table(rows,cols,actions){if(!rows.length)return '<div class="card empty">Sin datos todavía. Crea el primero con el formulario.</div>';return `<div class="tablewrap"><table><thead><tr>${cols.map(c=>`<th>${c[1]}</th>`).join('')}${actions?'<th>Acciones</th>':''}</tr></thead><tbody>${rows.map(r=>`<tr>${cols.map(c=>`<td data-label="${c[1]}">${esc(r[c[0]]??'')}</td>`).join('')}${actions?`<td data-label="Acciones"><div class="scanrow">${actions(r)}</div></td>`:''}</tr>`).join('')}</tbody></table></div>`}
 const money=c=>'$'+(Number(c||0)/100).toLocaleString('es-MX',{minimumFractionDigits:2});
 const uid=()=>{const c=globalThis.crypto;return (c&&c.randomUUID)?c.randomUUID():String(Date.now())+Math.random().toString(16).slice(2)};
+
+let modalScrollY=0;
+function lockModalScroll(){if(document.body.classList.contains('modal-open'))return;modalScrollY=window.scrollY;document.body.style.top=`-${modalScrollY}px`;document.body.classList.add('modal-open')}
+function unlockModalScroll(){if(!$('#modal').hidden||!$('#equipment-form-modal').hidden)return;document.body.classList.remove('modal-open');document.body.style.top='';window.scrollTo(0,modalScrollY)}
+function syncModalEsc(){if($('#modal').hidden&&$('#equipment-form-modal').hidden)document.removeEventListener('keydown',modalEsc);else document.addEventListener('keydown',modalEsc)}
+function closeModal(){$('#modal').hidden=true;syncModalEsc();$('#picker-search').hidden=false;$('#picker-list').classList.remove('equipment-detail-grid');$('#picker-list').classList.add('client-list');$('#modal .modal-card').classList.remove('equipment-detail-modal','modal-front');unlockModalScroll()}
+function closeEquipmentForm(){if($('#equipment-form-modal').hidden)return;$('#equipment-form-modal').hidden=true;syncModalEsc();unlockModalScroll()}
+function openEquipmentForm(){lockModalScroll();$('#equipment-form-modal').hidden=false;syncModalEsc()}
+function modalEsc(e){if(e.key!=='Escape')return;if(!$('#modal').hidden)closeModal();else closeEquipmentForm()}
+document.querySelectorAll('#modal [data-close]').forEach(b=>b.onclick=closeModal);
+document.querySelectorAll('#equipment-form-modal [data-close]').forEach(b=>b.onclick=closeEquipmentForm);
+function openEquipmentDetails(r){
+  const fields=[['id','ID'],['code','Código'],['serial','Serie'],['product_name','Modelo'],['sku','SKU'],['site_name','Sede'],['sublocation_name','Sububicación'],['status','Estado'],['client_code','Código cliente'],['client_name','Cliente'],['responsible_code','Código responsable'],['responsible','Responsable'],['notes','Notas'],['book_value_cents','Valor libro'],['created_at','Creado'],['updated_at','Actualizado']];
+  $('#picker-title').textContent='Detalle del equipo '+r.code;
+  lockModalScroll();
+  $('#modal').classList.add('modal-front');
+  $('#picker-search').hidden=true;
+  const list=$('#picker-list');
+  list.classList.remove('client-list');
+  list.classList.add('equipment-detail-grid');
+  $('#modal .modal-card').classList.add('equipment-detail-modal');
+  list.innerHTML=fields.map(([key,label])=>{const value=key==='book_value_cents'?money(r[key]):(r[key]??'—');return `<div class="equipment-detail-item"><dt>${label}</dt><dd>${esc(value||'—')}</dd></div>`}).join('');
+  $('#modal').hidden=false;
+  syncModalEsc();
+  $('#modal .modal-head button').focus();
+}
+async function openPicker({title,endpoint,emptyMsg,badge,onPick}){
+  $('#picker-title').textContent=title;lockModalScroll();$('#modal').classList.add('modal-front');$('#modal').hidden=false;syncModalEsc();
+  const search=$('#picker-search');search.value='';
+  let items=[];
+  try{items=await api(endpoint)}catch(e){$('#picker-list').innerHTML='<div class="client-empty">'+esc(e.message)+'</div>';return}
+  const render=()=>{const q=search.value.trim().toLowerCase();const list=items.filter(c=>!q||(c.code||'').toLowerCase().includes(q)||(c.name||'').toLowerCase().includes(q)).sort((a,b)=>(b.is_internal?1:0)-(a.is_internal?1:0)||String(a.code).localeCompare(String(b.code)));
+    $('#picker-list').innerHTML=list.length?list.map(c=>`<button type="button" class="client-option" data-code="${esc(c.code)}"><span><strong>${esc(c.code)}</strong> · ${esc(c.name)}${badge&&badge(c)?' <span class="badge">'+esc(badge(c))+'</span>':''}</span><span>${esc([c.phone,c.email].filter(Boolean).join(' · '))}</span></button>`).join(''):'<div class="client-empty">'+esc(emptyMsg)+'</div>';
+    document.querySelectorAll('.client-option').forEach(b=>b.onclick=()=>{const c=items.find(x=>x.code===b.dataset.code);closeModal();if(c)onPick(c)})};
+  search.oninput=render;render();search.focus();
+}
+const openClientModal=onPick=>openPicker({title:'Seleccionar cliente',endpoint:'/api/clients',emptyMsg:'No hay clientes registrados. Créalos en Catálogo.',badge:c=>c.is_internal?'Depósito':'',onPick});
+const openResponsibleModal=onPick=>openPicker({title:'Seleccionar responsable',endpoint:'/api/responsibles',emptyMsg:'No hay responsables registrados. Créalos en Catálogo.',onPick});
 
 function loadScriptOnce(src){
   return new Promise((ok,bad)=>{if([...document.scripts].some(x=>x.src&&x.src.includes('html5-qrcode')))return ok();const sc=document.createElement('script');sc.src=src;sc.onload=ok;sc.onerror=()=>bad(new Error('No se pudo cargar lector'));document.head.appendChild(sc)});
@@ -68,10 +106,14 @@ async escanear(){const sites=await api('/api/sites');cache.sites=sites;$('#view'
   $('#scanform').onsubmit=async e=>{e.preventDefault();const code=$('#code').value.trim(); if(!code){$('#scanmsg').textContent='Escribe o escanea un código.';return;} const item={code,status:$('#status').value,site_id:$('#site').value,client_event_id:uid()}; try{const d=await api('/api/scan',{method:'POST',body:JSON.stringify(item)}); $('#scanmsg').textContent=d.duplicate?'Ya estaba registrado, no se duplicó.':d.out_of_radius?'Registrado fuera de radio, queda marcado.':'Escaneo registrado.'; $('#code').value=''; $('#code').focus(); }catch(err){ if(!navigator.onLine){const q=queue(); q.push(item); setQueue(q); $('#scanmsg').textContent='Sin conexión: quedó en cola offline.';} else $('#scanmsg').textContent=err.message; }}; 
 },
 
-async equipos(){const [rows,products,sites]=await Promise.all([api('/api/equipment'),api('/api/products'),api('/api/sites')]);
-$('#view').innerHTML=`<div class="toolbar"><label>Importar CSV<input type="file" id="csv" accept=".csv"></label><button id="validate" class="secondary">Validar CSV</button><button id="confirm">Confirmar importación</button><a class="btn secondary" href="/api/equipment/template.csv">Plantilla</a><button id="export" class="secondary">Exportar CSV</button></div><p id="importmsg"></p>
+async equipos(){const [rows,products,sites,subs,clients,responsibles]=await Promise.all([api('/api/equipment'),api('/api/products'),api('/api/sites'),api('/api/sublocations'),api('/api/clients'),api('/api/responsibles')]);cache.clients=clients;const canWrite=!me||me.role!=='LECTURA';
+const equipmentActions=r=>`<button type="button" class="secondary eq-detail" data-id="${esc(r.id)}">Ver detalle</button>${canWrite?`<button type="button" class="secondary eq-edit" data-id="${esc(r.id)}">Editar</button><button type="button" class="secondary eq-del" data-id="${esc(r.id)}">Borrar</button>`:''}`;
+$('#view').innerHTML=`<div class="toolbar"><label>Importar CSV<input type="file" id="csv" accept=".csv"></label><button id="validate" class="secondary">Validar CSV</button><button id="confirm">Confirmar importación</button><a class="btn secondary" href="/api/equipment/template.csv">Plantilla</a><button id="export" class="secondary">Exportar CSV</button><button id="eq-new">Nuevo equipo</button></div><p id="importmsg"></p>
 <div class="card"><h2>Escanear código (QR / barras)</h2><div id="eq-reader" style="width:100%;max-width:420px"></div><video id="eq-cam" playsinline muted style="display:none;width:100%;max-width:420px;border-radius:12px;background:#111"></video><div class="toolbar"><label>Destino del escaneo<select id="scan-target"><option value="code">Código equipo</option><option value="serial">Serie</option><option value="sku">Modelo (SKU)</option></select></label><button type="button" id="eq-startcam">Abrir cámara</button><button type="button" class="secondary" id="eq-stopcam">Detener</button><button type="button" class="secondary" id="eq-zoomout">Zoom -</button><button type="button" class="secondary" id="eq-zoomin">Zoom +</button><button type="button" class="secondary" id="eq-gencode">Generar código</button></div><p id="eq-scanmsg">Escanea QR o código de barras (Code128/EAN/UPC/Code39/ITF/DataMatrix). Si a ≤15 cm sale borroso, aleja a 15-25 cm o usa Zoom +; si no hay etiqueta, usa "Generar código" o escribe manualmente.</p></div>
-<form id="new" class="card"><h2>Nuevo equipo</h2><label>Código<input name="code" id="eq-code" required placeholder="Escanea, genera o escribe"></label><label>Serie<input name="serial" id="eq-serial" placeholder="Escanea o escribe (opcional)"></label><label>Modelo<select name="product_id" id="eq-product">${products.map(p=>`<option value="${p.id}" data-sku="${esc(p.sku)}">${esc(p.sku)} · ${esc(p.name)}</option>`).join('')}</select></label><label>Sede<select name="site_id">${sites.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label><label>Estado<select name="status"><option>IN_WAREHOUSE</option><option>INSTALLED</option><option>IN_REPAIR</option></select></label><label>Cliente<input name="client_name"></label><button>Crear equipo</button></form><br>${table(rows,[['code','Código'],['serial','Serie'],['product_name','Modelo'],['site_name','Sede'],['sublocation_name','Sububicación'],['status','Estado'],['client_name','Cliente']])}`;
+<form id="new" class="equipment-form"><input type="hidden" name="id" id="eq-id"><label>Código<input name="code" id="eq-code" required placeholder="Escanea, genera o escribe"></label><label>Serie<input name="serial" id="eq-serial" placeholder="Escanea o escribe (opcional)"></label><label>Modelo<select name="product_id" id="eq-product" required>${products.map(p=>`<option value="${p.id}" data-sku="${esc(p.sku)}">${esc(p.sku)} · ${esc(p.name)}</option>`).join('')}</select></label><label>Sede<select name="site_id" id="eq-site" required>${sites.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label><label>Sububicación<select name="sublocation_id" id="eq-sub" required></select></label><label>Estado<select name="status" id="eq-status"><option>IN_WAREHOUSE</option><option>INSTALLED</option><option>IN_REPAIR</option><option>RETIRED</option></select></label><label>Cliente (código obligatorio)<div class="scanrow"><input name="client_code" id="eq-client-code" required placeholder="Ej. CLI-001 o CLI-000 (depósito)" autocomplete="off"><button type="button" class="secondary" id="eq-client-pick">Buscar cliente</button></div><span id="eq-client-info" class="hint"></span></label><label>Responsable (código)<div class="scanrow"><input name="responsible_code" id="eq-responsible-code" placeholder="Ej. RESP-001 (opcional)" autocomplete="off"><button type="button" class="secondary" id="eq-responsible-pick">Buscar responsable</button></div><span id="eq-responsible-info" class="hint"></span></label><label>Notas<textarea name="notes" id="eq-notes"></textarea></label><label>Valor libro (centavos)<input name="book_value_cents" id="eq-value" type="number" min="0" value="0"></label><p id="eq-form-error" class="warn" role="alert"></p><div class="toolbar"><button type="submit" id="eq-save">Crear equipo</button><button type="button" class="secondary" id="eq-cancel" hidden>Cancelar edición</button></div></form><br>${table(rows,[['code','Código'],['serial','Serie'],['product_name','Modelo'],['site_name','Sede'],['sublocation_name','Sububicación'],['status','Estado'],['client_code','Cód. cliente'],['client_name','Cliente'],['responsible_code','Cód. responsable'],['responsible','Responsable'],['book_value_cents','Valor libro']],equipmentActions)}`;
+const form=$('#new');
+form.classList.remove('card');
+$('#equipment-form-content').replaceChildren(form);
   const scanner=createScanner({readerId:'eq-reader',videoId:'eq-cam',msgId:'#eq-scanmsg',zoomInId:'#eq-zoomin',zoomOutId:'#eq-zoomout',onCode:(val)=>{
     const target=$('#scan-target').value;
     if(target==='sku'){
@@ -86,7 +128,56 @@ $('#view').innerHTML=`<div class="toolbar"><label>Importar CSV<input type="file"
   }});
   stopScan=scanner.stop; $('#eq-startcam').onclick=scanner.start; $('#eq-stopcam').onclick=scanner.stop;
   $('#eq-gencode').onclick=()=>{const v='EQ-'+Date.now().toString(36).toUpperCase(); $('#eq-code').value=v; $('#eq-scanmsg').textContent='Código generado: '+v; $('#eq-code').focus();};
-  $('#new').onsubmit=async e=>{e.preventDefault();try{const fd=Object.fromEntries(new FormData(e.target)); fd.code=(fd.code||'').trim(); fd.serial=(fd.serial||'').trim(); if(!fd.code){$('#importmsg').textContent='El código es obligatorio (escanea, genera o escribe).'; return;} await api('/api/equipment',{method:'POST',body:JSON.stringify(fd)}); go('equipos'); }catch(err){$('#importmsg').textContent=err.message;}};
+  let lookupSeq=0;
+  const syncClient=async()=>{const seq=++lookupSeq;const v=$('#eq-client-code').value.trim();
+    if(!v){const message=stSel.value==='INSTALLED'?'Para instalar, selecciona un cliente real.':'Obligatorio: escribe el código o abre «Buscar cliente».';$('#eq-client-code').setCustomValidity(message);$('#eq-client-info').textContent=message;return}
+    try{const c=await api('/api/clients/lookup?code='+encodeURIComponent(v));if(seq!==lookupSeq)return;
+      const internalForInstalled=c.is_internal&&stSel.value==='INSTALLED';
+      const message=internalForInstalled?'Para instalar, selecciona un cliente real.':'';
+      $('#eq-client-code').setCustomValidity(message);
+      $('#eq-client-info').textContent=internalForInstalled?message:c.is_internal?'Depósito interno (equipo sin cliente): '+c.code+' · '+c.name:'Cliente: '+c.code+' · '+c.name+(c.phone?' · '+c.phone:'');
+    }catch(e){if(seq!==lookupSeq)return;$('#eq-client-code').setCustomValidity('');$('#eq-client-info').textContent='Código no registrado: '+v+' (abre «Buscar cliente»)';}
+  };
+  let respSeq=0;
+  const syncResponsible=async()=>{const seq=++respSeq;const v=$('#eq-responsible-code').value.trim();
+    if(!v){$('#eq-responsible-info').textContent='Opcional: escribe el código o abre «Buscar responsable».';return}
+    try{const r=await api('/api/responsibles/lookup?code='+encodeURIComponent(v));if(seq!==respSeq)return;
+      $('#eq-responsible-info').textContent='Responsable: '+r.code+' · '+r.name+(r.phone?' · '+r.phone:'');
+    }catch(e){if(seq!==respSeq)return;$('#eq-responsible-info').textContent='Código no registrado: '+v+' (abre «Buscar responsable»)';}
+  };
+  const stSel=$('#eq-status');
+  const updateSubs=sel=>{const sid=$('#eq-site').value;const list=subs.filter(s=>!sid||s.site_id===sid);$('#eq-sub').innerHTML=list.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join('');$('#eq-sub').value=list.some(s=>s.id===sel)?sel:(list[0]?list[0].id:'');};
+  stSel.onchange=()=>{const client=$('#eq-client-code');if(stSel.value==='INSTALLED'&&client.value.trim().toUpperCase()==='CLI-000')client.value='';if(stSel.value==='IN_WAREHOUSE'&&!client.value.trim())client.value='CLI-000';syncClient()};
+  $('#eq-site').onchange=()=>updateSubs();
+  $('#eq-client-code').oninput=syncClient;
+  $('#eq-responsible-code').oninput=syncResponsible;
+  updateSubs(); if(stSel.value==='IN_WAREHOUSE'){$('#eq-client-code').value='CLI-000';} syncClient(); syncResponsible();
+  $('#eq-client-pick').onclick=()=>openClientModal(c=>{$('#eq-client-code').value=c.code;syncClient();});
+  $('#eq-responsible-pick').onclick=()=>openResponsibleModal(r=>{$('#eq-responsible-code').value=r.code;syncResponsible();});
+  const resetForm=()=>{form.reset();$('#eq-id').value='';$('#eq-form-title').textContent='Nuevo equipo';$('#eq-save').textContent='Crear equipo';$('#eq-cancel').hidden=true;$('#eq-form-error').textContent='';updateSubs();if(stSel.value==='IN_WAREHOUSE')$('#eq-client-code').value='CLI-000';syncClient();syncResponsible();};
+  $('#eq-new').onclick=()=>{resetForm();openEquipmentForm();$('#eq-code').focus()};
+  $('#eq-cancel').onclick=()=>{resetForm();closeEquipmentForm()};
+  const editRow=r=>{
+    $('#eq-id').value=r.id||'';$('#eq-form-title').textContent='Editar equipo: '+(r.code||'');$('#eq-save').textContent='Guardar cambios';$('#eq-cancel').hidden=false;
+    $('#eq-code').value=r.code||'';$('#eq-serial').value=r.serial||'';$('#eq-product').value=r.product_id||'';$('#eq-site').value=r.site_id||'';updateSubs(r.sublocation_id||'');
+    stSel.value=r.status||'IN_WAREHOUSE';$('#eq-client-code').value=r.client_code||'CLI-000';$('#eq-responsible-code').value=r.responsible_code||'';$('#eq-notes').value=r.notes||'';$('#eq-value').value=r.book_value_cents??0;
+    $('#eq-form-error').textContent='';syncClient();syncResponsible();openEquipmentForm();$('#eq-code').focus();
+  };
+  $('#view').onclick=async e=>{
+    const detail=e.target.closest('.eq-detail'), edit=e.target.closest('.eq-edit'), del=e.target.closest('.eq-del');
+    if(detail){const r=rows.find(x=>x.id===detail.dataset.id);if(r)openEquipmentDetails(r);return}
+    if(edit){const r=rows.find(x=>x.id===edit.dataset.id);if(r)editRow(r);return}
+    if(del){const r=rows.find(x=>x.id===del.dataset.id);if(!r||!confirm('¿Eliminar el equipo '+r.code+'?'))return;
+      try{await api('/api/equipment/'+r.id,{method:'DELETE'});go('equipos')}catch(err){$('#importmsg').textContent=err.message}}
+  };
+  form.onsubmit=async e=>{e.preventDefault();$('#eq-form-error').textContent='';try{const fd=Object.fromEntries(new FormData(e.target)); const id=fd.id||''; delete fd.id;
+    fd.code=(fd.code||'').trim(); fd.serial=(fd.serial||'').trim(); fd.client_code=(fd.client_code||'').trim(); fd.responsible_code=(fd.responsible_code||'').trim(); delete fd.client_name;
+    if(fd.book_value_cents!=='')fd.book_value_cents=Number(fd.book_value_cents);
+    if(!fd.code){$('#eq-form-error').textContent='El código es obligatorio (escanea, genera o escribe).'; return;}
+    if(!fd.client_code){$('#eq-form-error').textContent='El código de cliente es obligatorio.'; return;}
+    await api('/api/equipment'+(id?'/'+id:''),{method:id?'PUT':'POST',body:JSON.stringify(fd)});closeEquipmentForm();go('equipos');
+  }catch(err){$('#eq-form-error').textContent=err.message;}};
+  if(!canWrite){$('#eq-new').hidden=true;document.querySelectorAll('.toolbar #validate,.toolbar #confirm').forEach(b=>b.hidden=true);}
   const upload=async confirm=>{const f=$('#csv').files[0];if(!f)return alert('Elige el CSV');const fd=new FormData();fd.append('file',f);const r=await fetch('/api/equipment/import?confirm='+confirm,{method:'POST',headers:{Authorization:'Bearer '+token},body:fd});const d=await r.json();$('#importmsg').textContent=`Correctos: ${d.ok}. Errores: ${(d.errors||[]).join(' | ')||'ninguno'}`;if(confirm&&d.ok)go('equipos')};
   $('#validate').onclick=()=>upload(false); $('#confirm').onclick=()=>upload(true);
   $('#export').onclick=async()=>{const r=await fetch('/api/equipment/export.csv',{headers:{Authorization:'Bearer '+token}});const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='equipos.csv';a.click()};
@@ -107,8 +198,8 @@ async incidencias(){const [rows,eq]=await Promise.all([api('/api/incidents'),api
   $('#iclose').onclick=async()=>{const id=$('#iid').value.trim();if(!id){alert('Indica ID de incidencia');return;}try{await api(`/api/incidents/${id}/close`,{method:'POST',body:JSON.stringify({destination:$('#idest').value})});go('incidencias')}catch(e){alert(e.message)}};
 },
 
-async catalogo(){const [sites,subs,products]=await Promise.all([api('/api/sites'),api('/api/sublocations'),api('/api/products')]);$('#view').innerHTML=`<div class="grid"><form id="site" class="card"><h2>Sede</h2><label>Nombre<input name="name" required></label><label>Ciudad<input name="city"></label><button>Crear sede</button></form><form id="sub" class="card"><h2>Sububicación</h2><label>Sede<select name="site_id">${sites.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label><label>Nombre<input name="name" required></label><button>Crear sububicación</button></form><form id="prod" class="card"><h2>Modelo</h2><label>SKU<input name="sku" required></label><label>Nombre<input name="name" required></label><label>Mínimo<input name="min_stock" type="number" value="0"></label><button>Crear modelo</button></form></div><h2>Sedes</h2>${table(sites,[['name','Sede'],['city','Ciudad']])}<h2>Sububicaciones</h2>${table(subs,[['site_name','Sede'],['name','Sububicación']])}<h2>Modelos</h2>${table(products,[['sku','SKU'],['name','Modelo'],['min_stock','Mínimo']])}`;
-  for(const [id,path] of [['site','/api/sites'],['sub','/api/sublocations'],['prod','/api/products']])$('#'+id).onsubmit=async e=>{e.preventDefault();const o=Object.fromEntries(new FormData(e.target));if(o.min_stock)o.min_stock=Number(o.min_stock);await api(path,{method:'POST',body:JSON.stringify(o)});go('catalogo')};
+async catalogo(){const [sites,subs,products,clients,responsibles]=await Promise.all([api('/api/sites'),api('/api/sublocations'),api('/api/products'),api('/api/clients'),api('/api/responsibles')]);cache.clients=clients;$('#view').innerHTML=`<div class="grid"><form id="site" class="card"><h2>Sede</h2><label>Nombre<input name="name" required></label><label>Ciudad<input name="city"></label><button>Crear sede</button></form><form id="sub" class="card"><h2>Sububicación</h2><label>Sede<select name="site_id">${sites.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label><label>Nombre<input name="name" required></label><button>Crear sububicación</button></form><form id="prod" class="card"><h2>Modelo</h2><label>SKU<input name="sku" required></label><label>Nombre<input name="name" required></label><label>Mínimo<input name="min_stock" type="number" value="0"></label><button>Crear modelo</button></form><form id="client" class="card"><h2>Cliente</h2><label>Código<input name="code" required placeholder="CLI-001"></label><label>Nombre<input name="name" required></label><label>Teléfono<input name="phone"></label><label>Correo<input name="email" type="email"></label><button>Crear cliente</button></form><form id="responsible" class="card"><h2>Responsable</h2><label>Código<input name="code" required placeholder="RESP-001"></label><label>Nombre<input name="name" required></label><label>Teléfono<input name="phone"></label><label>Correo<input name="email" type="email"></label><button>Crear responsable</button></form></div><h2>Sedes</h2>${table(sites,[['name','Sede'],['city','Ciudad']])}<h2>Sububicaciones</h2>${table(subs,[['site_name','Sede'],['name','Sububicación']])}<h2>Modelos</h2>${table(products,[['sku','SKU'],['name','Modelo'],['min_stock','Mínimo']])}<h2>Clientes</h2>${table(clients.map(c=>({...c,name:c.is_internal?c.name+' (interno, no instalar)':c.name})),[['code','Código'],['name','Nombre'],['phone','Teléfono'],['email','Correo'],['active','Activo']])}<h2>Responsables</h2>${table(responsibles,[['code','Código'],['name','Nombre'],['phone','Teléfono'],['email','Correo'],['active','Activo']])}`;
+  for(const [id,path] of [['site','/api/sites'],['sub','/api/sublocations'],['prod','/api/products'],['client','/api/clients'],['responsible','/api/responsibles']])$('#'+id).onsubmit=async e=>{e.preventDefault();const o=Object.fromEntries(new FormData(e.target));if(o.min_stock)o.min_stock=Number(o.min_stock);await api(path,{method:'POST',body:JSON.stringify(o)});go('catalogo')};
 },
 
 async usuarios(){const rows=await api('/api/users');$('#view').innerHTML=`<form id="newuser" class="card"><h2>Nuevo usuario</h2><label>Nombre<input name="name" required></label><label>Correo<input name="email" type="email" required></label><label>Contraseña<input name="password" type="password" required minlength="10"></label><label>Rol<select name="role"><option>ADMIN</option><option>OPERADOR</option><option>TECNICO</option><option>LECTURA</option></select></label><button>Crear usuario</button></form><div class="card"><h2>Mi MFA</h2><button id="enroll">Generar secreto MFA</button><p id="secret"></p><label>Código<input id="mfcode"></label><button id="verify" class="secondary">Activar MFA</button></div><br>${table(rows,[['name','Nombre'],['email','Correo'],['role','Rol'],['active','Activo'],['mfa_enabled','MFA']])}`;
