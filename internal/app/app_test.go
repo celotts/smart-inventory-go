@@ -36,3 +36,18 @@ func TestDistance(t *testing.T) {
 		t.Fatal("dist")
 	}
 }
+
+func TestEquipmentDuplicateMessage(t *testing.T) {
+	if got := equipmentDuplicateMessage(" eq-1 ", "S2", "EQ-1", "S1"); got == "" {
+		t.Fatal("código duplicado no detectado")
+	}
+	if got := equipmentDuplicateMessage("EQ-2", " s1 ", "EQ-1", "S1"); got == "" {
+		t.Fatal("serie duplicada no detectada")
+	}
+	if got := equipmentDuplicateMessage("EQ-2", "S2", "EQ-1", "S1"); got != "" {
+		t.Fatalf("falso duplicado: %s", got)
+	}
+	if got := equipmentDuplicateMessage("ABC", " abc ", "", ""); got == "" {
+		t.Fatal("código y serie iguales no detectados")
+	}
+}
