@@ -13,6 +13,7 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -23,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -90,8 +92,16 @@ func write(w http.ResponseWriter, code int, v any) {
 func err(w http.ResponseWriter, code int, msg string) {
 	write(w, code, map[string]any{"error": msg})
 }
-func body(r *http.Request, v any) { json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(v) }
-func user(r *http.Request) User   { u, _ := r.Context().Value(userKey).(User); return u }
+func body(r *http.Request, v any) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(io.LimitReader(r.Body, 2<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil && err != io.EOF {
+		return err
+	}
+	return nil
+}
+func user(r *http.Request) User { u, _ := r.Context().Value(userKey).(User); return u }
 func (a *App) token(u User) string {
 	h := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
 	p, _ := json.Marshal(map[string]any{"sub": u.ID, "email": u.Email, "name": u.Name, "role": u.Role, "exp": time.Now().Add(12 * time.Hour).Unix()})
@@ -133,12 +143,30 @@ func (a *App) auth(next http.Handler) http.Handler {
 }
 func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Email, Password, MFA string }
-	body(r, &in)
-	var id, name, hash, role string
+	if e := body(r, &in); e != nil {
+		err(w, 400, "JSON inválido")
+		return
+	}
+	in.Email = strings.TrimSpace(in.Email)
+	in.Password = strings.TrimSpace(in.Password)
+	in.MFA = strings.TrimSpace(in.MFA)
+	if in.Email == "" || in.Password == "" {
+		err(w, 400, "Correo y contraseña son requeridos")
+		return
+	}
+	var id, email, name, hash, role string
 	var mfa bool
 	var secret sql.NullString
-	e := a.Pool.QueryRow(r.Context(), `SELECT id::text,name,password_hash,role,mfa_enabled,mfa_secret FROM users WHERE lower(email)=lower($1) AND active`, in.Email).Scan(&id, &name, &hash, &role, &mfa, &secret)
-	if e != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(in.Password)) != nil {
+	e := a.Pool.QueryRow(r.Context(), `SELECT id::text,email,name,password_hash,role,mfa_enabled,mfa_secret FROM users WHERE lower(email)=lower($1) AND active`, in.Email).Scan(&id, &email, &name, &hash, &role, &mfa, &secret)
+	if errors.Is(e, pgx.ErrNoRows) {
+		err(w, 401, "Correo o contraseña incorrectos")
+		return
+	}
+	if e != nil {
+		err(w, 500, "No se pudo iniciar sesión")
+		return
+	}
+	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(in.Password)) != nil {
 		err(w, 401, "Correo o contraseña incorrectos")
 		return
 	}
@@ -146,7 +174,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		err(w, 401, "Código MFA incorrecto o faltante")
 		return
 	}
-	u := User{id, strings.ToLower(in.Email), name, role}
+	u := User{id, strings.ToLower(email), name, role}
 	a.audit(r, u, "login", "Inicio de sesión")
 	write(w, 200, map[string]any{"token": a.token(u), "user": u})
 }
@@ -220,7 +248,10 @@ func (a *App) create(w http.ResponseWriter, r *http.Request, res string) {
 		return
 	}
 	var in map[string]any
-	body(r, &in)
+	if e := body(r, &in); e != nil {
+		err(w, 400, "JSON inválido")
+		return
+	}
 	if res == "users" {
 		if user(r).Role != "ADMIN" {
 			err(w, 403, "Solo administración crea usuarios")
@@ -242,6 +273,25 @@ func (a *App) create(w http.ResponseWriter, r *http.Request, res string) {
 		write(w, 201, map[string]any{"id": id})
 		return
 	}
+	if res == "equipment" {
+		code := strings.TrimSpace(strOr(in["code"], ""))
+		serial := strings.TrimSpace(strOr(in["serial"], ""))
+		if code == "" {
+			err(w, 400, "El código del equipo es obligatorio")
+			return
+		}
+		msg, e := a.checkEquipmentDuplicate(r.Context(), code, serial, "")
+		if e != nil {
+			err(w, 500, "No se pudo verificar si el equipo ya existe")
+			return
+		}
+		if msg != "" {
+			err(w, 409, msg)
+			return
+		}
+		in["code"] = code
+		in["serial"] = serial
+	}
 	if res == "incidents" {
 		in["sla_due_at"] = SLADue(strOr(in["severity"], "MEDIA"), time.Now())
 		cols := append(append([]string{}, fields[res]...), "sla_due_at", "created_by")
@@ -251,6 +301,45 @@ func (a *App) create(w http.ResponseWriter, r *http.Request, res string) {
 	}
 	a.insert(w, r, res, fields[res], in)
 }
+
+func normalizeEquipmentCode(v string) string {
+	return strings.ToLower(strings.TrimSpace(v))
+}
+
+func equipmentDuplicateMessage(code, serial, existingCode, existingSerial string) string {
+	nc, ns := normalizeEquipmentCode(code), normalizeEquipmentCode(serial)
+	ec, es := normalizeEquipmentCode(existingCode), normalizeEquipmentCode(existingSerial)
+	if nc != "" && ns != "" && nc == ns {
+		return "Código y serie son iguales. Revisa si escaneaste dos veces el mismo código."
+	}
+	if nc != "" && (nc == ec || nc == es) {
+		return fmt.Sprintf("Ese código ya existe en el equipo %s. No se puede registrar otra vez.", existingCode)
+	}
+	if ns != "" && (ns == es || ns == ec) {
+		return fmt.Sprintf("Esa serie ya existe en el equipo %s. No se puede registrar otra vez.", existingCode)
+	}
+	return ""
+}
+
+func (a *App) checkEquipmentDuplicate(ctx context.Context, code, serial, excludeID string) (string, error) {
+	if msg := equipmentDuplicateMessage(code, serial, "", ""); msg != "" {
+		return msg, nil
+	}
+	var existingCode, existingSerial string
+	e := a.Pool.QueryRow(ctx, `SELECT code,coalesce(serial,'') FROM equipment WHERE ($3='' OR id::text<>$3) AND (lower(code)=lower($1) OR ($2<>'' AND lower(coalesce(serial,''))=lower($2)) OR ($2<>'' AND lower(code)=lower($2)) OR lower(coalesce(serial,''))=lower($1)) LIMIT 1`, code, serial, excludeID).Scan(&existingCode, &existingSerial)
+	if e != nil {
+		if strings.Contains(e.Error(), "no rows in result set") {
+			return "", nil
+		}
+		return "", e
+	}
+	msg := equipmentDuplicateMessage(code, serial, existingCode, existingSerial)
+	if msg == "" {
+		msg = "Ese código o serie ya existe. No se puede registrar otra vez."
+	}
+	return msg, nil
+}
+
 func strOr(v any, d string) string {
 	if s, ok := v.(string); ok && s != "" {
 		return s
@@ -282,7 +371,38 @@ func (a *App) update(w http.ResponseWriter, r *http.Request, res string) {
 		return
 	}
 	var in map[string]any
-	body(r, &in)
+	if e := body(r, &in); e != nil {
+		err(w, 400, "JSON inválido")
+		return
+	}
+	if res == "equipment" {
+		var code, serial string
+		if e := a.Pool.QueryRow(r.Context(), `SELECT code,coalesce(serial,'') FROM equipment WHERE id=$1`, r.PathValue("id")).Scan(&code, &serial); e != nil {
+			err(w, 404, "No encontrado")
+			return
+		}
+		if v, ok := in["code"]; ok {
+			code = strings.TrimSpace(strOr(v, ""))
+			in["code"] = code
+		}
+		if v, ok := in["serial"]; ok {
+			serial = strings.TrimSpace(strOr(v, ""))
+			in["serial"] = serial
+		}
+		if code == "" {
+			err(w, 400, "El código del equipo es obligatorio")
+			return
+		}
+		msg, e := a.checkEquipmentDuplicate(r.Context(), code, serial, r.PathValue("id"))
+		if e != nil {
+			err(w, 500, "No se pudo verificar si el equipo ya existe")
+			return
+		}
+		if msg != "" {
+			err(w, 409, msg)
+			return
+		}
+	}
 	sets, args := []string{}, []any{}
 	for _, c := range fields[res] {
 		if v, ok := in[c]; ok {
@@ -317,29 +437,56 @@ func (a *App) del(w http.ResponseWriter, r *http.Request, res string) {
 	write(w, 200, map[string]any{"ok": true})
 }
 func (a *App) dashboard(w http.ResponseWriter, r *http.Request) {
-	out, _ := rows(r.Context(), a, `SELECT (SELECT count(*) FROM equipment) equipment,(SELECT count(*) FROM equipment WHERE status='INSTALLED') installed,(SELECT count(*) FROM equipment WHERE status='IN_WAREHOUSE') warehouse,(SELECT count(*) FROM equipment WHERE status='IN_REPAIR') repair,(SELECT count(*) FROM incidents WHERE status<>'CLOSED') open_incidents,(SELECT coalesce(sum(book_value_cents),0) FROM equipment) book_value_cents,(SELECT count(*) FROM products p WHERE (SELECT count(*) FROM equipment e WHERE e.product_id=p.id AND e.status='IN_WAREHOUSE')<p.min_stock) below_min`)
+	out, e := rows(r.Context(), a, `SELECT (SELECT count(*) FROM equipment) equipment,(SELECT count(*) FROM equipment WHERE status='INSTALLED') installed,(SELECT count(*) FROM equipment WHERE status='IN_WAREHOUSE') warehouse,(SELECT count(*) FROM equipment WHERE status='IN_REPAIR') repair,(SELECT count(*) FROM incidents WHERE status<>'CLOSED') open_incidents,(SELECT coalesce(sum(book_value_cents),0) FROM equipment) book_value_cents,(SELECT count(*) FROM products p WHERE (SELECT count(*) FROM equipment e WHERE e.product_id=p.id AND e.status='IN_WAREHOUSE')<p.min_stock) below_min`)
+	if e != nil || len(out) == 0 {
+		err(w, 500, "No se pudo cargar dashboard")
+		return
+	}
 	write(w, 200, out[0])
 }
 func (a *App) stock(w http.ResponseWriter, r *http.Request) {
-	out, _ := rows(r.Context(), a, `SELECT si.name site,coalesce(sub.name,'') sublocation,e.status,count(*) qty,coalesce(sum(e.book_value_cents),0) book_value_cents FROM equipment e LEFT JOIN sites si ON si.id=e.site_id LEFT JOIN sublocations sub ON sub.id=e.sublocation_id GROUP BY si.name,sub.name,e.status ORDER BY si.name,sub.name,e.status`)
+	out, e := rows(r.Context(), a, `SELECT si.name site,coalesce(sub.name,'') sublocation,e.status,count(*) qty,coalesce(sum(e.book_value_cents),0) book_value_cents FROM equipment e LEFT JOIN sites si ON si.id=e.site_id LEFT JOIN sublocations sub ON sub.id=e.sublocation_id GROUP BY si.name,sub.name,e.status ORDER BY si.name,sub.name,e.status`)
+	if e != nil {
+		err(w, 500, "No se pudo consultar existencias")
+		return
+	}
 	write(w, 200, out)
 }
 func (a *App) duplicates(w http.ResponseWriter, r *http.Request) {
-	out, _ := rows(r.Context(), a, `SELECT serial,count(*) qty,string_agg(code,', ') codes FROM equipment WHERE serial<>'' GROUP BY serial HAVING count(*)>1`)
+	out, e := rows(r.Context(), a, `SELECT serial,count(*) qty,string_agg(code,', ') codes FROM equipment WHERE serial<>'' GROUP BY serial HAVING count(*)>1`)
+	if e != nil {
+		err(w, 500, "No se pudo consultar duplicados")
+		return
+	}
 	write(w, 200, out)
 }
 func (a *App) movements(w http.ResponseWriter, r *http.Request) {
-	out, _ := rows(r.Context(), a, `SELECT m.*,e.code,u.email user_email FROM movements m LEFT JOIN equipment e ON e.id=m.equipment_id LEFT JOIN users u ON u.id=m.user_id ORDER BY m.created_at DESC LIMIT 500`)
+	out, e := rows(r.Context(), a, `SELECT m.*,e.code,u.email user_email FROM movements m LEFT JOIN equipment e ON e.id=m.equipment_id LEFT JOIN users u ON u.id=m.user_id ORDER BY m.created_at DESC LIMIT 500`)
+	if e != nil {
+		err(w, 500, "No se pudo consultar movimientos")
+		return
+	}
 	write(w, 200, out)
 }
 func (a *App) auditList(w http.ResponseWriter, r *http.Request) {
-	out, _ := rows(r.Context(), a, `SELECT id,user_email,action,detail,ip,created_at FROM audit_logs ORDER BY created_at DESC LIMIT 500`)
+	out, e := rows(r.Context(), a, `SELECT id,user_email,action,detail,ip,created_at FROM audit_logs ORDER BY created_at DESC LIMIT 500`)
+	if e != nil {
+		err(w, 500, "No se pudo consultar auditoría")
+		return
+	}
 	write(w, 200, out)
 }
 func (a *App) scanResolve(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Code string }
-	body(r, &in)
-	out, _ := rows(r.Context(), a, `SELECT e.*,p.name product_name,si.name site_name FROM equipment e LEFT JOIN products p ON p.id=e.product_id LEFT JOIN sites si ON si.id=e.site_id WHERE e.code=$1 OR e.serial=$1 LIMIT 1`, strings.TrimSpace(in.Code))
+	if e := body(r, &in); e != nil {
+		err(w, 400, "JSON inválido")
+		return
+	}
+	out, e := rows(r.Context(), a, `SELECT e.*,p.name product_name,si.name site_name FROM equipment e LEFT JOIN products p ON p.id=e.product_id LEFT JOIN sites si ON si.id=e.site_id WHERE e.code=$1 OR e.serial=$1 LIMIT 1`, strings.TrimSpace(in.Code))
+	if e != nil {
+		err(w, 500, "No se pudo buscar código")
+		return
+	}
 	if len(out) == 0 {
 		err(w, 404, "Código no encontrado")
 		return
@@ -356,7 +503,15 @@ func (a *App) scan(w http.ResponseWriter, r *http.Request) {
 		Code, Status, SiteID, SublocationID, ClientEventID, Notes string
 		Lat, Lng                                                  *float64
 	}
-	body(r, &in)
+	if e := body(r, &in); e != nil {
+		err(w, 400, "JSON inválido")
+		return
+	}
+	in.Code = strings.TrimSpace(in.Code)
+	if in.Code == "" {
+		err(w, 400, "Código requerido")
+		return
+	}
 	var id, oldStatus string
 	var oldSite sql.NullString
 	e := a.Pool.QueryRow(r.Context(), `SELECT id::text,status,site_id::text FROM equipment WHERE code=$1 OR serial=$1`, in.Code).Scan(&id, &oldStatus, &oldSite)
@@ -368,13 +523,22 @@ func (a *App) scan(w http.ResponseWriter, r *http.Request) {
 		err(w, 409, "Equipo dado de baja: no se puede mover")
 		return
 	}
+	// idempotencia: si el evento ya existe, no volver a mover el equipo
+	if in.ClientEventID != "" {
+		var exists bool
+		if e := a.Pool.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM movements WHERE client_event_id=$1)`, in.ClientEventID).Scan(&exists); e == nil && exists {
+			write(w, 200, map[string]any{"ok": true, "duplicate": true, "message": "Escaneo ya registrado, no se duplicó"})
+			return
+		}
+	}
 	outRadius := false
-	if in.Lat != nil && in.SiteID != "" {
+	if in.Lat != nil && in.Lng != nil && in.SiteID != "" {
 		var slat, slng sql.NullFloat64
 		var radius int
-		a.Pool.QueryRow(r.Context(), `SELECT lat,lng,radius_m FROM sites WHERE id=$1`, in.SiteID).Scan(&slat, &slng, &radius)
-		if slat.Valid && DistanceM(*in.Lat, *in.Lng, slat.Float64, slng.Float64) > float64(radius) {
-			outRadius = true
+		if e := a.Pool.QueryRow(r.Context(), `SELECT lat,lng,radius_m FROM sites WHERE id=$1`, in.SiteID).Scan(&slat, &slng, &radius); e == nil && slat.Valid && slng.Valid {
+			if DistanceM(*in.Lat, *in.Lng, slat.Float64, slng.Float64) > float64(radius) {
+				outRadius = true
+			}
 		}
 	}
 	ct, e := a.Pool.Exec(r.Context(), `INSERT INTO movements(equipment_id,user_id,type,from_site_id,to_site_id,from_status,to_status,lat,lng,out_of_radius,client_event_id,notes) VALUES($1,$2,'SCAN',$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(client_event_id) DO NOTHING`, id, user(r).ID, nullUUID(oldSite.String), nullUUID(in.SiteID), oldStatus, strOr(in.Status, oldStatus), in.Lat, in.Lng, outRadius, nullStr(in.ClientEventID), in.Notes)
@@ -386,7 +550,16 @@ func (a *App) scan(w http.ResponseWriter, r *http.Request) {
 		write(w, 200, map[string]any{"ok": true, "duplicate": true, "message": "Escaneo ya registrado, no se duplicó"})
 		return
 	}
-	a.Pool.Exec(r.Context(), `UPDATE equipment SET status=$2,site_id=coalesce($3,site_id),sublocation_id=coalesce($4,sublocation_id),updated_at=now() WHERE id=$1`, id, strOr(in.Status, oldStatus), nullUUID(in.SiteID), nullUUID(in.SublocationID))
+	status := strOr(in.Status, oldStatus)
+	allowed := map[string]bool{"IN_WAREHOUSE": true, "INSTALLED": true, "IN_REPAIR": true, "RETIRED": true}
+	if !allowed[status] {
+		err(w, 400, "Estado inválido")
+		return
+	}
+	if _, e := a.Pool.Exec(r.Context(), `UPDATE equipment SET status=$2,site_id=coalesce($3,site_id),sublocation_id=coalesce($4,sublocation_id),updated_at=now() WHERE id=$1`, id, status, nullUUID(in.SiteID), nullUUID(in.SublocationID)); e != nil {
+		err(w, 500, "No se pudo actualizar equipo")
+		return
+	}
 	a.audit(r, user(r), "escaneo", in.Code)
 	write(w, 200, map[string]any{"ok": true, "out_of_radius": outRadius})
 }
@@ -405,7 +578,10 @@ func SLADue(sev string, now time.Time) time.Time {
 }
 func (a *App) closeIncident(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Destination string }
-	body(r, &in)
+	if e := body(r, &in); e != nil {
+		err(w, 400, "JSON inválido")
+		return
+	}
 	if !map[string]bool{"TALLER": true, "REPARADO": true, "BAJA": true}[in.Destination] {
 		err(w, 400, "Cerrar exige destino: TALLER, REPARADO o BAJA")
 		return
@@ -425,19 +601,30 @@ func (a *App) closeIncident(w http.ResponseWriter, r *http.Request) {
 }
 func (a *App) createCount(w http.ResponseWriter, r *http.Request) {
 	var in struct{ SiteID, Mode string }
-	body(r, &in)
+	if e := body(r, &in); e != nil {
+		err(w, 400, "JSON inválido")
+		return
+	}
+	if in.SiteID == "" {
+		err(w, 400, "Selecciona una sede")
+		return
+	}
 	var id string
-	e := a.Pool.QueryRow(r.Context(), `INSERT INTO count_sessions(site_id,mode,created_by) VALUES($1,$2,$3) RETURNING id::text`, nullUUID(in.SiteID), strOr(in.Mode, "MANUAL"), user(r).ID).Scan(&id)
+	e := a.Pool.QueryRow(r.Context(), `INSERT INTO count_sessions(site_id,mode,created_by) VALUES($1,$2,$3) RETURNING id::text`, in.SiteID, strOr(in.Mode, "MANUAL"), user(r).ID).Scan(&id)
 	if e != nil {
 		err(w, 400, "No se pudo crear conteo")
 		return
 	}
 	// líneas esperadas por equipo de la sede (conteo ciego: front no muestra esperado al contar)
-	a.Pool.Exec(r.Context(), `INSERT INTO count_lines(session_id,product_id,equipment_id,sublocation_id,expected,counted) SELECT $1,product_id,id,sublocation_id,1,0 FROM equipment WHERE site_id=$2 AND status<>'RETIRED' ON CONFLICT DO NOTHING`, id, nullUUID(in.SiteID))
+	a.Pool.Exec(r.Context(), `INSERT INTO count_lines(session_id,product_id,equipment_id,sublocation_id,expected,counted) SELECT $1,product_id,id,sublocation_id,1,0 FROM equipment WHERE site_id=$2 AND status<>'RETIRED' ON CONFLICT DO NOTHING`, id, in.SiteID)
 	write(w, 201, map[string]any{"id": id})
 }
 func (a *App) listCounts(w http.ResponseWriter, r *http.Request) {
-	out, _ := rows(r.Context(), a, `SELECT c.*,si.name site_name,(SELECT count(*) FROM count_lines l WHERE l.session_id=c.id) lines,(SELECT count(*) FROM count_lines l WHERE l.session_id=c.id AND l.counted<>l.expected) differences FROM count_sessions c LEFT JOIN sites si ON si.id=c.site_id ORDER BY c.created_at DESC LIMIT 100`)
+	out, e := rows(r.Context(), a, `SELECT c.*,si.name site_name,(SELECT count(*) FROM count_lines l WHERE l.session_id=c.id) lines,(SELECT count(*) FROM count_lines l WHERE l.session_id=c.id AND l.counted<>l.expected) differences FROM count_sessions c LEFT JOIN sites si ON si.id=c.site_id ORDER BY c.created_at DESC LIMIT 100`)
+	if e != nil {
+		err(w, 500, "No se pudo consultar conteos")
+		return
+	}
 	write(w, 200, out)
 }
 func (a *App) countLine(w http.ResponseWriter, r *http.Request) {
@@ -445,10 +632,13 @@ func (a *App) countLine(w http.ResponseWriter, r *http.Request) {
 		Code, EquipmentID, SublocationID string
 		Counted                          *int
 	}
-	body(r, &in)
+	if e := body(r, &in); e != nil {
+		err(w, 400, "JSON inválido")
+		return
+	}
 	eq := in.EquipmentID
 	if eq == "" && in.Code != "" {
-		a.Pool.QueryRow(r.Context(), `SELECT id::text FROM equipment WHERE code=$1 OR serial=$1`, in.Code).Scan(&eq)
+		a.Pool.QueryRow(r.Context(), `SELECT id::text FROM equipment WHERE code=$1 OR serial=$1`, strings.TrimSpace(in.Code)).Scan(&eq)
 	}
 	if eq == "" {
 		err(w, 404, "Equipo no encontrado")
@@ -458,9 +648,10 @@ func (a *App) countLine(w http.ResponseWriter, r *http.Request) {
 	if in.Counted != nil {
 		counted = *in.Counted
 	}
-	_, e := a.Pool.Exec(r.Context(), `INSERT INTO count_lines(session_id,equipment_id,sublocation_id,expected,counted) VALUES($1,$2,$3,1,$4) ON CONFLICT(session_id,equipment_id) DO UPDATE SET counted=EXCLUDED.counted`, r.PathValue("id"), eq, nullUUID(in.SublocationID), counted)
+	// Si el equipo no estaba en la sesión (inesperado), expected=0 para marcar diferencia.
+	_, e := a.Pool.Exec(r.Context(), `INSERT INTO count_lines(session_id,equipment_id,sublocation_id,expected,counted) VALUES($1,$2,$3,0,$4) ON CONFLICT(session_id,equipment_id) DO UPDATE SET counted=EXCLUDED.counted`, r.PathValue("id"), eq, nullUUID(in.SublocationID), counted)
 	if e != nil {
-		err(w, 400, "No se pudo registrar línea; no mezcles manual y escaneo en la misma línea")
+		err(w, 400, "No se pudo registrar línea")
 		return
 	}
 	write(w, 200, map[string]any{"ok": true, "blind": true})
@@ -475,9 +666,12 @@ func CountHasDifferences(expected, counted []int) bool {
 }
 func (a *App) closeCount(w http.ResponseWriter, r *http.Request) {
 	var diffs int
-	a.Pool.QueryRow(r.Context(), `SELECT count(*) FROM count_lines WHERE session_id=$1 AND counted<>expected`, r.PathValue("id")).Scan(&diffs)
+	if e := a.Pool.QueryRow(r.Context(), `SELECT count(*) FROM count_lines WHERE session_id=$1 AND counted<>expected`, r.PathValue("id")).Scan(&diffs); e != nil {
+		err(w, 404, "Conteo no encontrado")
+		return
+	}
 	if diffs > 0 && user(r).Role != "ADMIN" {
-		err(w, 403, "Hay diferencias: debe cerrar administración/supervisión")
+		err(w, 403, "Hay diferencias: solo ADMIN puede cerrar")
 		return
 	}
 	ct, e := a.Pool.Exec(r.Context(), `UPDATE count_sessions SET status='CLOSED',closed_by=$2,closed_at=now() WHERE id=$1 AND status='OPEN'`, r.PathValue("id"), user(r).ID)
@@ -492,6 +686,10 @@ func ParseCSV(data []byte) ([][]string, error) {
 	return csv.NewReader(strings.NewReader(string(data))).ReadAll()
 }
 func (a *App) importCSV(w http.ResponseWriter, r *http.Request) {
+	if user(r).Role == "LECTURA" {
+		err(w, 403, "Tu rol es solo lectura")
+		return
+	}
 	confirm := r.URL.Query().Get("confirm") == "true"
 	f, _, e := r.FormFile("file")
 	if e != nil {
@@ -516,6 +714,7 @@ func (a *App) importCSV(w http.ResponseWriter, r *http.Request) {
 		return ""
 	}
 	errs, ok := []string{}, 0
+	seen := map[string]int{}
 	for ln, rec := range recs[1:] {
 		code, sku, site := get(rec, "codigo"), get(rec, "modelo_sku"), get(rec, "sede")
 		var pid, sid sql.NullString
@@ -525,14 +724,43 @@ func (a *App) importCSV(w http.ResponseWriter, r *http.Request) {
 			errs = append(errs, fmt.Sprintf("Línea %d: falta código o modelo/sede no existe (no se inventa)", ln+2))
 			continue
 		}
+		serial := get(rec, "serie")
+		dupMsg, dupErr := a.checkEquipmentDuplicate(r.Context(), code, serial, "")
+		if dupErr != nil {
+			errs = append(errs, fmt.Sprintf("Línea %d: no se pudo verificar duplicado", ln+2))
+			continue
+		}
+		if dupMsg != "" {
+			errs = append(errs, fmt.Sprintf("Línea %d: %s", ln+2, dupMsg))
+			continue
+		}
+		seenDuplicate := false
+		for _, key := range []string{normalizeEquipmentCode(code), normalizeEquipmentCode(serial)} {
+			if key == "" {
+				continue
+			}
+			if first, exists := seen[key]; exists {
+				errs = append(errs, fmt.Sprintf("Línea %d: código o serie repetido en el CSV, ya viene en la línea %d", ln+2, first))
+				seenDuplicate = true
+				break
+			}
+		}
+		if seenDuplicate {
+			continue
+		}
+		for _, key := range []string{normalizeEquipmentCode(code), normalizeEquipmentCode(serial)} {
+			if key != "" {
+				seen[key] = ln + 2
+			}
+		}
 		if !confirm {
 			ok++
 			continue
 		}
 		val, _ := strconv.ParseFloat(strings.ReplaceAll(get(rec, "valor_libro"), ",", ""), 64)
-		_, e := a.Pool.Exec(r.Context(), `INSERT INTO equipment(code,serial,product_id,site_id,status,responsible,client_name,book_value_cents) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, code, get(rec, "serie"), pid.String, sid.String, strOr(get(rec, "estado"), "IN_WAREHOUSE"), get(rec, "responsable"), get(rec, "cliente"), int64(val*100))
+		_, e := a.Pool.Exec(r.Context(), `INSERT INTO equipment(code,serial,product_id,site_id,status,responsible,client_name,book_value_cents) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, code, serial, pid.String, sid.String, strOr(get(rec, "estado"), "IN_WAREHOUSE"), get(rec, "responsable"), get(rec, "cliente"), int64(val*100))
 		if e != nil {
-			errs = append(errs, fmt.Sprintf("Línea %d: código duplicado o dato inválido", ln+2))
+			errs = append(errs, fmt.Sprintf("Línea %d: código o serie duplicado, o dato inválido", ln+2))
 		} else {
 			ok++
 		}
@@ -587,19 +815,31 @@ func ValidTOTP(secret, code string, t time.Time) bool {
 }
 func (a *App) mfaEnroll(w http.ResponseWriter, r *http.Request) {
 	secret := NewTOTPSecret()
-	a.Pool.Exec(r.Context(), `UPDATE users SET mfa_secret=$2,mfa_enabled=false WHERE id=$1`, user(r).ID, secret)
+	if _, e := a.Pool.Exec(r.Context(), `UPDATE users SET mfa_secret=$2,mfa_enabled=false WHERE id=$1`, user(r).ID, secret); e != nil {
+		err(w, 500, "No se pudo generar MFA")
+		return
+	}
 	write(w, 200, map[string]any{"secret": secret, "message": "Guárdalo en tu app autenticadora y verifica un código para activar"})
 }
 func (a *App) mfaVerify(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Code string }
-	body(r, &in)
+	if e := body(r, &in); e != nil {
+		err(w, 400, "JSON inválido")
+		return
+	}
 	var secret sql.NullString
-	a.Pool.QueryRow(r.Context(), `SELECT mfa_secret FROM users WHERE id=$1`, user(r).ID).Scan(&secret)
+	if e := a.Pool.QueryRow(r.Context(), `SELECT mfa_secret FROM users WHERE id=$1`, user(r).ID).Scan(&secret); e != nil {
+		err(w, 404, "Usuario no encontrado")
+		return
+	}
 	if !ValidTOTP(secret.String, in.Code, time.Now()) {
 		err(w, 400, "Código incorrecto")
 		return
 	}
-	a.Pool.Exec(r.Context(), `UPDATE users SET mfa_enabled=true WHERE id=$1`, user(r).ID)
+	if _, e := a.Pool.Exec(r.Context(), `UPDATE users SET mfa_enabled=true WHERE id=$1`, user(r).ID); e != nil {
+		err(w, 500, "No se pudo activar MFA")
+		return
+	}
 	write(w, 200, map[string]any{"ok": true})
 }
 func SortedKeys(m map[string]any) []string {

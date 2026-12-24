@@ -19,7 +19,13 @@ func (a *App) MigrateSeed(ctx context.Context) error {
 		return nil
 	}
 	h, _ := bcrypt.GenerateFromPassword([]byte("Demo1234!"), bcrypt.DefaultCost)
-	a.Pool.Exec(ctx, `INSERT INTO users(email,name,password_hash,role) VALUES('admin@demo.local','Admin Demo',$1,'ADMIN'),('operador@demo.local','Operador Demo',$1,'OPERADOR') ON CONFLICT(email) DO NOTHING`, string(h))
+	// Demo: asegura acceso aun si el volumen ya existía con otra contraseña/MFA.
+	if _, e := a.Pool.Exec(ctx, `INSERT INTO users(email,name,password_hash,role,active,mfa_enabled,mfa_secret) VALUES
+		('admin@demo.local','Admin Demo',$1,'ADMIN',true,false,NULL),
+		('operador@demo.local','Operador Demo',$1,'OPERADOR',true,false,NULL)
+		ON CONFLICT(email) DO UPDATE SET name=EXCLUDED.name,password_hash=EXCLUDED.password_hash,role=EXCLUDED.role,active=true,mfa_enabled=false,mfa_secret=NULL`, string(h)); e != nil {
+		return e
+	}
 	var site, sub, prod string
 	a.Pool.QueryRow(ctx, `INSERT INTO sites(name,city) VALUES('Matriz','Querétaro') ON CONFLICT DO NOTHING RETURNING id::text`).Scan(&site)
 	if site == "" {
