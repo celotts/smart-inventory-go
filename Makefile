@@ -1,9 +1,13 @@
+COMPOSE = docker compose -f deployments/docker-compose.yml $(if $(wildcard .env),--env-file .env,)
+
 up:
-	docker compose -f deployments/docker-compose.yml up --build -d
+	$(COMPOSE) up --build -d
 	@echo "Smart Inventory Go: http://localhost:8082"
 down:
-	docker compose -f deployments/docker-compose.yml down
+	$(COMPOSE) down
 logs:
-	docker compose -f deployments/docker-compose.yml logs -f api
+	$(COMPOSE) logs -f api
+ps:
+	$(COMPOSE) ps
 test:
 	go test ./...
