@@ -28,6 +28,8 @@ En **Equipos**, **Nuevo equipo** y **Editar** abren un modal con el formulario; 
 
 Los **Movimientos** se generan automáticamente al pulsar **Registrar escaneo** en **Escanear**; no se crean manualmente desde un formulario.
 
+Al escanear un código o seleccionar un producto, se genera una imagen QR o Code 128 a partir del valor leído o del SKU. Se muestra temporalmente en el formulario y no se almacena como archivo ni en la base de datos.
+
 ## Matriz de paridad Python vs Go
 
 | Función | Python | Go primera entrega |

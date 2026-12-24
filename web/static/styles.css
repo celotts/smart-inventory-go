@@ -70,6 +70,20 @@ video{width:100%;max-height:55vh;background:#111;border-radius:16px}
 aside .go-badge{min-height:0;padding:0;background:transparent;color:inherit;font-size:.7rem;font-weight:600;letter-spacing:0}
 
 .hint{color:var(--muted);margin:0 0 8px}
+.scan-preview{margin:12px 0;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--bg)}
+.scan-preview figcaption{margin-bottom:8px;font-weight:650}
+.scan-preview img{display:block;max-width:100%;max-height:320px;width:auto;height:auto;padding:8px;background:#fff;border-radius:8px;image-rendering:pixelated}
+.scan-preview-layout{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;align-items:stretch;margin:12px 0}
+.scan-preview-layout.has-preview{grid-template-columns:minmax(0,360px) minmax(220px,1fr)}
+.scan-camera{min-width:0}
+.scan-camera #reader,.scan-camera>video{width:100%;max-width:360px!important}
+.scan-camera #reader video{width:100%!important;max-width:360px!important;max-height:260px!important;object-fit:contain}
+.scan-camera>video{max-height:260px;object-fit:contain}
+.scan-preview-layout .scan-preview{display:flex;flex-direction:column;justify-content:center;min-width:0;max-width:360px;margin:0}
+.scan-preview-layout .scan-preview[data-format="code128"]{align-self:start;justify-content:flex-start}
+.scan-preview-layout .scan-preview[data-format="qr"] img{max-height:180px;margin:0 auto}
+.scan-preview-layout .scan-preview[data-format="qr"] figcaption{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.scan-preview-layout>.toolbar{grid-column:1/-1}
 .scanrow{display:flex;gap:10px;align-items:stretch}
 .scanrow input{flex:1 1 auto;min-width:0}
 .scanrow button{align-self:stretch;height:auto}
@@ -77,6 +91,7 @@ aside .go-badge{min-height:0;padding:0;background:transparent;color:inherit;font
 .scanpanel #eqreader{width:100%;max-width:520px}
 .warn{color:#8a1f1f;font-weight:700;min-height:1.45em}
 @media(max-width:760px){.scanrow{flex-direction:column}.scanrow button{width:100%}}
+@media(max-width:760px){.scan-preview-layout.has-preview{grid-template-columns:minmax(0,1fr)}}
 
 .modal{position:fixed;inset:0;z-index:30;display:grid;place-items:center;padding:16px}
 .modal.modal-front{z-index:40}

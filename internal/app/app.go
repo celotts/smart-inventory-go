@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -15,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
 	"math"
 	"net/http"
@@ -24,6 +26,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/boombuler/barcode"
+	"github.com/boombuler/barcode/code128"
+	"github.com/boombuler/barcode/qr"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
@@ -57,6 +62,7 @@ func (a *App) Routes(mux *http.ServeMux) {
 	mux.Handle("GET /api/duplicates", a.auth(http.HandlerFunc(a.duplicates)))
 	mux.Handle("GET /api/movements", a.auth(http.HandlerFunc(a.movements)))
 	mux.Handle("GET /api/audit", a.auth(http.HandlerFunc(a.auditList)))
+	mux.Handle("POST /api/code-preview", a.auth(http.HandlerFunc(a.codePreview)))
 	mux.Handle("POST /api/scan/resolve", a.auth(http.HandlerFunc(a.scanResolve)))
 	mux.Handle("POST /api/scan", a.auth(http.HandlerFunc(a.scan)))
 	mux.Handle("POST /api/equipment/import", a.auth(http.HandlerFunc(a.importCSV)))
@@ -226,9 +232,9 @@ func (a *App) list(w http.ResponseWriter, r *http.Request, res string) {
 		"sites":        `SELECT * FROM sites ORDER BY name`,
 		"sublocations": `SELECT s.*,si.name site_name FROM sublocations s JOIN sites si ON si.id=s.site_id ORDER BY si.name,s.name`,
 		"products":     `SELECT * FROM products ORDER BY name`,
-		"clients":       `SELECT * FROM clients ORDER BY code`,
-		"responsibles":  `SELECT * FROM responsibles ORDER BY code`,
-		"equipment":     `SELECT e.*,p.name product_name,p.sku,si.name site_name,sub.name sublocation_name,coalesce(c.name,e.client_name) client_name,coalesce(r.name,e.responsible) responsible FROM equipment e LEFT JOIN products p ON p.id=e.product_id LEFT JOIN sites si ON si.id=e.site_id LEFT JOIN sublocations sub ON sub.id=e.sublocation_id LEFT JOIN clients c ON c.code=e.client_code LEFT JOIN responsibles r ON r.code=e.responsible_code ORDER BY e.created_at,e.code LIMIT 1000`,
+		"clients":      `SELECT * FROM clients ORDER BY code`,
+		"responsibles": `SELECT * FROM responsibles ORDER BY code`,
+		"equipment":    `SELECT e.*,p.name product_name,p.sku,si.name site_name,sub.name sublocation_name,coalesce(c.name,e.client_name) client_name,coalesce(r.name,e.responsible) responsible FROM equipment e LEFT JOIN products p ON p.id=e.product_id LEFT JOIN sites si ON si.id=e.site_id LEFT JOIN sublocations sub ON sub.id=e.sublocation_id LEFT JOIN clients c ON c.code=e.client_code LEFT JOIN responsibles r ON r.code=e.responsible_code ORDER BY e.created_at,e.code LIMIT 1000`,
 		"incidents":    `SELECT i.*,e.code equipment_code FROM incidents i LEFT JOIN equipment e ON e.id=i.equipment_id ORDER BY i.created_at DESC LIMIT 500`,
 	}[res]
 	out, e := rows(r.Context(), a, q)
@@ -242,10 +248,10 @@ func (a *App) list(w http.ResponseWriter, r *http.Request, res string) {
 var fields = map[string][]string{
 	"users": {"email", "name", "role", "active"}, "sites": {"name", "address", "city", "lat", "lng", "radius_m", "active"},
 	"sublocations": {"site_id", "name"}, "products": {"sku", "name", "brand", "category", "min_stock", "book_value_cents"},
-	"clients": {"code", "name", "phone", "email", "active"},
+	"clients":      {"code", "name", "phone", "email", "active"},
 	"responsibles": {"code", "name", "phone", "email", "active"},
-	"equipment": {"code", "serial", "product_id", "site_id", "sublocation_id", "status", "responsible_code", "responsible", "client_code", "client_name", "notes", "book_value_cents"},
-	"incidents": {"equipment_id", "title", "description", "severity", "status", "assigned_to"},
+	"equipment":    {"code", "serial", "product_id", "site_id", "sublocation_id", "status", "responsible_code", "responsible", "client_code", "client_name", "notes", "book_value_cents"},
+	"incidents":    {"equipment_id", "title", "description", "severity", "status", "assigned_to"},
 }
 
 func (a *App) create(w http.ResponseWriter, r *http.Request, res string) {
@@ -693,6 +699,60 @@ type scanRequest struct {
 	Notes         string   `json:"notes"`
 	Lat           *float64 `json:"lat"`
 	Lng           *float64 `json:"lng"`
+}
+
+type codePreviewRequest struct {
+	Value  string `json:"value"`
+	Format string `json:"format"`
+}
+
+func codePreviewPNG(value, format string) ([]byte, error) {
+	value = strings.TrimSpace(value)
+	if value == "" || len(value) > 512 {
+		return nil, errors.New("El código debe tener entre 1 y 512 caracteres")
+	}
+	var generated barcode.Barcode
+	width, height := 640, 320
+	var e error
+	switch format {
+	case "qr":
+		width, height = 320, 320
+		generated, e = qr.Encode(value, qr.M, qr.Auto)
+	case "code128":
+		generated, e = code128.Encode(value)
+	default:
+		return nil, errors.New("Formato de código no soportado")
+	}
+	if e != nil {
+		return nil, e
+	}
+	scaled, e := barcode.Scale(generated, width, height)
+	if e != nil {
+		return nil, e
+	}
+	var output bytes.Buffer
+	if e = png.Encode(&output, scaled); e != nil {
+		return nil, e
+	}
+	return output.Bytes(), nil
+}
+
+func (a *App) codePreview(w http.ResponseWriter, r *http.Request) {
+	var in codePreviewRequest
+	if e := body(r, &in); e != nil {
+		err(w, 400, "JSON inválido")
+		return
+	}
+	image, e := codePreviewPNG(in.Value, in.Format)
+	if e != nil {
+		err(w, 400, e.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(image)
 }
 
 func (a *App) scan(w http.ResponseWriter, r *http.Request) {

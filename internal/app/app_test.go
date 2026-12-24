@@ -1,6 +1,8 @@
 package app
 
 import (
+	"bytes"
+	"image/png"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -62,5 +64,34 @@ func TestScanRequestAcceptsClientJSON(t *testing.T) {
 	}
 	if in.Code != "EQ-1" || in.Status != "INSTALLED" || in.SiteID != "site-1" || in.ClientEventID != "event-1" {
 		t.Fatalf("unexpected decoded scan request: %+v", in)
+	}
+}
+
+func TestCodePreviewPNGFormats(t *testing.T) {
+	for _, tc := range []struct {
+		format string
+		width  int
+		height int
+	}{
+		{format: "qr", width: 320, height: 320},
+		{format: "code128", width: 640, height: 320},
+	} {
+		data, err := codePreviewPNG("EQ-001", tc.format)
+		if err != nil {
+			t.Fatalf("generate %s preview: %v", tc.format, err)
+		}
+		image, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("decode %s preview: %v", tc.format, err)
+		}
+		if bounds := image.Bounds(); bounds.Dx() != tc.width || bounds.Dy() != tc.height {
+			t.Fatalf("%s preview dimensions = %dx%d, want %dx%d", tc.format, bounds.Dx(), bounds.Dy(), tc.width, tc.height)
+		}
+	}
+}
+
+func TestCodePreviewPNGRejectsUnsupportedFormat(t *testing.T) {
+	if _, err := codePreviewPNG("EQ-001", "unknown"); err == nil {
+		t.Fatal("expected unsupported format error")
 	}
 }
