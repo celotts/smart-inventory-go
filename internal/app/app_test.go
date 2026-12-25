@@ -76,14 +76,22 @@ func TestScanRequestAcceptsClientJSON(t *testing.T) {
 
 func TestCodePreviewPNGFormats(t *testing.T) {
 	for _, tc := range []struct {
+		value  string
 		format string
 		width  int
 		height int
 	}{
-		{format: "qr", width: 320, height: 320},
-		{format: "code128", width: 640, height: 320},
+		{value: "EQ-001", format: "qr", width: 320, height: 320},
+		{value: "EQ-001", format: "code128", width: 640, height: 320},
+		{value: "EQ-001", format: "code39", width: 800, height: 320},
+		{value: "9789803690205", format: "ean13", width: 640, height: 320},
+		{value: "978980369020", format: "ean_13", width: 640, height: 320},
+		{value: "036000291452", format: "upca", width: 640, height: 320},
+		{value: "03600029145", format: "upc_a", width: 640, height: 320},
+		{value: "10012345678902", format: "itf14", width: 640, height: 320},
+		{value: "1001234567890", format: "itf", width: 640, height: 320},
 	} {
-		data, err := codePreviewPNG("EQ-001", tc.format)
+		data, err := codePreviewPNG(tc.value, tc.format)
 		if err != nil {
 			t.Fatalf("generate %s preview: %v", tc.format, err)
 		}
@@ -94,12 +102,34 @@ func TestCodePreviewPNGFormats(t *testing.T) {
 		if bounds := image.Bounds(); bounds.Dx() != tc.width || bounds.Dy() != tc.height {
 			t.Fatalf("%s preview dimensions = %dx%d, want %dx%d", tc.format, bounds.Dx(), bounds.Dy(), tc.width, tc.height)
 		}
+		// Zona de silencio: los bordes deben ser blancos para que la cámara lea.
+		for _, point := range [][2]int{{0, tc.height / 2}, {tc.width - 1, tc.height / 2}, {tc.width / 2, 0}, {tc.width / 2, tc.height - 1}} {
+			r, g, b, _ := image.At(point[0], point[1]).RGBA()
+			if r+g+b < 0x2f000 {
+				t.Fatalf("%s preview lacks quiet zone at %v", tc.format, point)
+			}
+		}
 	}
 }
 
 func TestCodePreviewPNGRejectsUnsupportedFormat(t *testing.T) {
 	if _, err := codePreviewPNG("EQ-001", "unknown"); err == nil {
 		t.Fatal("expected unsupported format error")
+	}
+}
+
+func TestCodePreviewPNGRejectsBadCheckDigit(t *testing.T) {
+	for _, tc := range []struct{ value, format string }{
+		{"9789803690204", "ean13"},
+		{"036000291453", "upca"},
+		{"10012345678903", "itf14"},
+		{"97898036902A5", "ean13"},
+		{"12345", "upca"},
+		{"EQ_001", "code39"},
+	} {
+		if _, err := codePreviewPNG(tc.value, tc.format); err == nil {
+			t.Fatalf("expected error for %s %q", tc.format, tc.value)
+		}
 	}
 }
 

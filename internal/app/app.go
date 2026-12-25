@@ -16,6 +16,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
 	"image/png"
 	"io"
 	"math"
@@ -28,7 +31,10 @@ import (
 
 	"github.com/boombuler/barcode"
 	"github.com/boombuler/barcode/code128"
+	"github.com/boombuler/barcode/code39"
+	"github.com/boombuler/barcode/ean"
 	"github.com/boombuler/barcode/qr"
+	"github.com/boombuler/barcode/twooffive"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
@@ -721,6 +727,61 @@ type codePreviewRequest struct {
 	Format string `json:"format"`
 }
 
+// gs1CheckDigit calcula el dígito de control GS1 (EAN-13, UPC-A e ITF-14)
+// sobre los dígitos de datos, sin incluir el dígito de control.
+func gs1CheckDigit(data string) int {
+	sum := 0
+	for i := 0; i < len(data); i++ {
+		d := int(data[len(data)-1-i] - '0')
+		if i%2 == 0 {
+			sum += d * 3
+		} else {
+			sum += d
+		}
+	}
+	return (10 - sum%10) % 10
+}
+
+// completeGS1 valida un código GS1 de total dígitos: si trae un dígito menos
+// agrega el dígito de control; si trae todos, verifica que el control cuadre.
+func completeGS1(value string, total int, label string) (string, error) {
+	for _, c := range value {
+		if c < '0' || c > '9' {
+			return "", fmt.Errorf("El código %s solo acepta números", label)
+		}
+	}
+	switch len(value) {
+	case total - 1:
+		return value + strconv.Itoa(gs1CheckDigit(value)), nil
+	case total:
+		if int(value[total-1]-'0') != gs1CheckDigit(value[:total-1]) {
+			return "", fmt.Errorf("El dígito de control del código %s no cuadra; revisa el código", label)
+		}
+		return value, nil
+	default:
+		return "", fmt.Errorf("El código %s debe tener %d dígitos (o %d sin dígito de control)", label, total, total-1)
+	}
+}
+
+func normalizeCodeFormat(format string) string {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "qr", "qr_code", "qrcode":
+		return "qr"
+	case "code128", "code_128":
+		return "code128"
+	case "code39", "code_39":
+		return "code39"
+	case "ean13", "ean_13", "ean-13":
+		return "ean13"
+	case "upca", "upc_a", "upc-a":
+		return "upca"
+	case "itf14", "itf_14", "itf-14", "itf":
+		return "itf14"
+	default:
+		return ""
+	}
+}
+
 func codePreviewPNG(value, format string) ([]byte, error) {
 	value = strings.TrimSpace(value)
 	if value == "" || len(value) > 512 {
@@ -729,27 +790,103 @@ func codePreviewPNG(value, format string) ([]byte, error) {
 	var generated barcode.Barcode
 	width, height := 640, 320
 	var e error
-	switch format {
+	switch normalizeCodeFormat(format) {
 	case "qr":
 		width, height = 320, 320
 		generated, e = qr.Encode(value, qr.M, qr.Auto)
 	case "code128":
 		generated, e = code128.Encode(value)
+	case "code39":
+		width = 800
+		generated, e = code39.Encode(strings.ToUpper(value), false, false)
+		if e != nil {
+			return nil, errors.New("El código Code 39 solo acepta letras mayúsculas, números y - . espacio $ / + %")
+		}
+	case "ean13":
+		var full string
+		full, e = completeGS1(value, 13, "EAN-13")
+		if e == nil {
+			generated, e = ean.Encode(full)
+		}
+	case "upca":
+		var full string
+		full, e = completeGS1(value, 12, "UPC-A")
+		if e == nil {
+			// UPC-A se codifica como EAN-13 con cero inicial.
+			generated, e = ean.Encode("0" + full)
+		}
+	case "itf14":
+		var full string
+		full, e = completeGS1(value, 14, "ITF-14")
+		if e == nil {
+			generated, e = twooffive.Encode(full, true)
+		}
 	default:
 		return nil, errors.New("Formato de código no soportado")
 	}
 	if e != nil {
 		return nil, e
 	}
-	scaled, e := barcode.Scale(generated, width, height)
-	if e != nil {
-		return nil, e
-	}
 	var output bytes.Buffer
-	if e = png.Encode(&output, scaled); e != nil {
+	if e = png.Encode(&output, renderBarcodeWithQuietZone(generated, width, height)); e != nil {
 		return nil, e
 	}
 	return output.Bytes(), nil
+}
+
+// renderBarcodeWithQuietZone dibuja el código centrado sobre fondo blanco,
+// con zona de silencio amplia y escala entera de módulos. Sin zona de
+// silencio y con escala fraccionaria, EAN-13/UPC-A/Code 39/ITF-14 generados
+// no se leen con la cámara aunque el código sea válido.
+func renderBarcodeWithQuietZone(generated barcode.Barcode, width, height int) image.Image {
+	bounds := generated.Bounds()
+	srcW, srcH := bounds.Dx(), bounds.Dy()
+	if srcW < 1 {
+		srcW = 1
+	}
+	if srcH < 1 {
+		srcH = 1
+	}
+	const quiet = 48
+	scaleX := (width - 2*quiet) / srcW
+	if scaleX < 1 {
+		scaleX = 1
+	}
+	scaleY := (height - 2*quiet) / srcH
+	if scaleY < 1 {
+		scaleY = 1
+	}
+	// QR conserva módulos cuadrados; en 1D la altura se estira.
+	if srcW == srcH {
+		if scaleY < scaleX {
+			scaleX = scaleY
+		} else {
+			scaleY = scaleX
+		}
+	}
+	drawW, drawH := srcW*scaleX, srcH*scaleY
+	if drawW > width {
+		drawW = width
+	}
+	if drawH > height {
+		drawH = height
+	}
+	offsetX := (width - drawW) / 2
+	offsetY := (height - drawH) / 2
+	canvas := image.NewRGBA(image.Rect(0, 0, width, height))
+	draw.Draw(canvas, canvas.Bounds(), &image.Uniform{C: color.White}, image.Point{}, draw.Src)
+	black := &image.Uniform{C: color.Black}
+	for y := 0; y < srcH; y++ {
+		for x := 0; x < srcW; x++ {
+			r, g, b, _ := generated.At(bounds.Min.X+x, bounds.Min.Y+y).RGBA()
+			if r+g+b > 0x18000 {
+				continue
+			}
+			rect := image.Rect(offsetX+x*scaleX, offsetY+y*scaleY, offsetX+(x+1)*scaleX, offsetY+(y+1)*scaleY)
+			draw.Draw(canvas, rect, black, image.Point{}, draw.Src)
+		}
+	}
+	return canvas
 }
 
 func (a *App) codePreview(w http.ResponseWriter, r *http.Request) {

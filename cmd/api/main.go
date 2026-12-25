@@ -28,7 +28,9 @@ func main() {
 	mux := http.NewServeMux()
 	a.Routes(mux)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		w.Header().Set("Pragma", "no-cache")
+		w.Header().Set("Expires", "0")
 		http.FileServer(http.FS(web.Files)).ServeHTTP(w, r)
 	})
 	port := os.Getenv("PORT")

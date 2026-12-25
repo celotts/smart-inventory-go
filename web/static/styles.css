@@ -77,11 +77,16 @@ aside .go-badge{min-height:0;padding:0;background:transparent;color:inherit;font
 .scan-camera{position:relative;width:min(100%,360px);max-width:360px;aspect-ratio:16/9;min-width:0;overflow:hidden;border-radius:12px;background:#111}
 .scan-camera-placeholder{position:absolute;inset:0;z-index:1;display:flex;align-items:center;justify-content:center;padding:12px;background:#edf1ef;color:var(--muted);font-weight:600;text-align:center}
 .scan-camera.is-active .scan-camera-placeholder{display:none}
-.scan-camera #reader,.scan-camera>video{position:absolute;inset:0;width:100%;height:100%;max-width:360px!important}
-.scan-camera #reader{overflow:hidden}
-.scan-camera #reader__scan_region{width:100%!important;height:100%!important;min-height:0!important;overflow:hidden}
-.scan-camera #reader video{width:100%!important;height:100%!important;max-width:360px!important;max-height:260px!important;object-fit:contain}
-.scan-camera>video{max-height:260px;aspect-ratio:16/9;object-fit:contain}
+.scan-guide{position:absolute;inset:16% 7%;z-index:3;display:none;border:3px solid rgba(255,255,255,.95);border-radius:14px;box-shadow:inset 0 0 0 1px rgba(0,0,0,.25);pointer-events:none}
+.scan-guide::after{content:"";position:absolute;left:4%;right:4%;top:50%;height:2px;background:rgba(255,90,90,.9);box-shadow:0 0 8px rgba(255,90,90,.8)}
+.scan-guide-label{position:absolute;left:50%;top:0;transform:translate(-50%,-50%);max-width:92%;padding:4px 12px;border-radius:999px;background:rgba(0,0,0,.68);color:#fff;font-size:.86rem;font-weight:650;line-height:1.25;text-align:center;white-space:nowrap}
+.scan-camera.is-active .scan-guide{display:block}
+@media(max-width:480px){.scan-guide{inset:14% 4%}.scan-guide-label{white-space:normal;font-size:.8rem}}
+.scan-camera .scan-reader,.scan-camera>.scan-video{position:absolute;inset:0;width:100%;height:100%;max-width:360px!important}
+.scan-camera .scan-reader{overflow:hidden}
+.scan-camera .scan-reader [id$="__scan_region"]{width:100%!important;height:100%!important;min-height:0!important;overflow:hidden}
+.scan-camera .scan-reader video{width:100%!important;height:100%!important;max-width:360px!important;max-height:260px!important;object-fit:contain}
+.scan-camera>.scan-video{max-height:260px;aspect-ratio:16/9;object-fit:contain}
 .scan-preview-layout .scan-preview{display:flex;flex-direction:column;justify-content:center;min-width:0;max-width:360px;margin:0}
 .scan-preview-layout .scan-preview[data-format="code128"]{align-self:start;justify-content:flex-start}
 .scan-preview-layout .scan-preview[data-format="qr"] img{max-height:calc(100% - 60px);margin:0 auto}
@@ -151,7 +156,7 @@ textarea{min-height:96px;resize:vertical}
 .scan-preview-layout .scan-preview[data-format="code128"],.scan-preview-layout .scan-preview[data-format="qr"]{height:auto;min-height:0;justify-content:flex-start;align-self:start}
 .scan-preview-layout .scan-preview-placeholder{display:flex;width:min(360px,100%);min-height:0;aspect-ratio:16/9;align-self:start;margin:0;border-style:dashed;color:var(--muted);font-weight:600;text-align:center;align-items:center;justify-content:center}
 .scan-preview-layout.has-preview .scan-preview-placeholder{display:none}
-.scan-preview-layout.has-active-camera .scan-camera #reader,.scan-preview-layout.has-active-camera .scan-camera>video{max-width:360px!important}
+.scan-preview-layout.has-active-camera .scan-camera .scan-reader,.scan-preview-layout.has-active-camera .scan-camera>.scan-video{max-width:360px!important}
 .scan-preview-layout.has-active-camera .scan-preview{width:min(360px,100%);max-width:360px;justify-self:start}
 
 .modal-card.equipment-form-modal-card{width:min(920px,100%);max-height:calc(100dvh - 32px);padding:clamp(16px,2.5vw,28px)}
@@ -190,3 +195,32 @@ textarea{min-height:96px;resize:vertical}
  .modal{padding:8px}
  .modal-card.equipment-form-modal-card{max-height:calc(100dvh - 16px)}
 }
+
+/* Equipos conserva cámara y código leído; Escanear muestra cámara + número digitalizado. */
+.scan-preview-layout:not(.scan-original-layout){grid-template-columns:minmax(0,360px);max-width:360px;margin-inline:auto}
+.scan-preview-layout:not(.scan-original-layout)>.toolbar{grid-column:1}
+.scan-original-layout{grid-template-columns:repeat(2,minmax(0,1fr));width:min(734px,100%);max-width:734px;margin-inline:auto}
+.scan-original-layout>.toolbar{grid-column:1/-1}
+@media(max-width:760px){.scan-original-layout{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.scan-original-layout .scan-code-value{padding:10px}}
+
+
+.scan-code-value{display:flex!important;visibility:visible;flex-direction:column;justify-content:center;gap:10px;width:min(360px,100%);min-height:0;aspect-ratio:16/9;padding:18px;border:1px solid var(--line);border-radius:12px;background:var(--bg);text-align:center;overflow:hidden}
+.scan-code-value span{color:var(--muted);font-weight:650}
+@media(max-width:760px){.scan-code-value{max-width:100%}}
+
+.scan-original-layout>.scan-camera,.scan-original-layout>.scan-code-value{width:100%;max-width:none;aspect-ratio:16/9}
+
+/* Escanear: recuadro derecho siempre visible con imagen del código e información. */
+.scan-code-value{gap:6px;padding:12px}
+.scan-code-preview{margin:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;min-height:0;width:100%}
+.scan-code-preview[hidden]{display:flex!important}
+.scan-code-preview img{display:block;max-width:100%;max-height:104px;width:auto;height:auto;object-fit:contain;padding:4px;background:#fff;border-radius:6px;image-rendering:pixelated}
+.scan-code-preview img:not([src]){display:none}
+.scan-code-preview figcaption{font-size:.85rem;color:var(--muted);font-weight:600;overflow-wrap:anywhere}
+
+/* Escanear: la imagen del código siempre cabe en el recuadro derecho. */
+.scan-code-value{justify-content:flex-start}
+.scan-code-value>span{flex:0 0 auto;line-height:1.2}
+.scan-code-preview{flex:1 1 auto;min-height:0}
+.scan-code-preview img{flex:0 1 auto;min-height:0;max-height:calc(100% - 44px)}
+.scan-code-preview figcaption{flex:0 0 auto;max-width:100%;line-height:1.25;overflow-wrap:anywhere}
