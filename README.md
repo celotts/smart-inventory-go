@@ -12,6 +12,8 @@ make up                # docker compose up --build -d
 Abrir [Smart Inventory](http://localhost:8082). Healthcheck: [http://localhost:8082/health](http://localhost:8082/health).
 Postgres expuesto en `localhost:5435` (datos persistentes en el volumen `pgdata`).
 
+Arquitectura: un solo contenedor `api` sirve el frontend (embebido en el binario Go) y el backend en el mismo origen (`http://localhost:8082`), y PostgreSQL corre en su propio contenedor. No hay un contenedor de frontend aparte: separar la pantalla en nginx agregaría CORS/proxy y otro punto de falla sin beneficio para este frente en JavaScript sin build. `make up` levanta ambos contenedores (`api` espera a que `postgres` esté saludable). Si los contenedores están abajo, el navegador puede mostrar la pantalla de login guardada en caché, pero el login avisa «Servicio no disponible, consulte con el administrador.», en vez de mostrar «Failed to fetch».
+
 Comandos: `make ps`, `make logs`, `make down`, `make test`. Para borrar también la base: `docker compose -f deployments/docker-compose.yml down -v`.
 
 Imagen: `docker build -f deployments/Dockerfile.api -t smart-inventory-go .`

@@ -1,7 +1,23 @@
 const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let token=localStorage.getItem('si_token')||'', me=null, cache={};
 const NAV=[['inicio','Inicio'],['escanear','Escanear'],['equipos','Equipos'],['existencias','Existencias'],['conteo','Conteo'],['movimientos','Movimientos'],['incidencias','Incidencias'],['catalogo','Catálogo'],['usuarios','Usuarios'],['auditoria','Auditoría']];
-async function api(path,opt={}){const r=await fetch(path,{...opt,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token,...(opt.headers||{})}});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||'No se pudo completar');return d}
+// Cuando el servicio no responde, el navegador solo dice «Failed to fetch».
+// Todo el frente pasa por fetchServer/api para mostrar en su lugar este
+// aviso, nunca el error crudo del navegador ni detalles de operación.
+const SERVER_DOWN_MSG='Servicio no disponible, consulte con el administrador.';
+function serverDownError(){const e=new Error(SERVER_DOWN_MSG);e.network=true;return e}
+async function fetchServer(path,opt={},timeoutMs=15000){
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeoutMs);
+  try{return await fetch(path,{...opt,signal:controller.signal})}
+  catch{throw serverDownError()}
+  finally{clearTimeout(timer)}
+}
+async function api(path,opt={}){
+  const r=await fetchServer(path,{...opt,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token,...(opt.headers||{})}});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok){const e=new Error(d.error||'No se pudo completar');e.status=r.status;throw e}
+  return d;
+}
 
 const CODE_FORMAT_LABELS={qr:'Código QR',code128:'Código de barras (Code 128)',code39:'Código de barras (Code 39)',ean13:'Código de barras (EAN-13)',upca:'Código de barras (UPC-A)',itf14:'Código de barras (ITF-14)'};
 function gs1CheckDigit(data){let sum=0;for(let i=0;i<data.length;i++){const d=Number(data[data.length-1-i]);sum+=i%2===0?d*3:d}return (10-sum%10)%10}
@@ -61,10 +77,10 @@ async function renderCodeImage(value,format,selector){
     let blob=null,lastError=null;
     for(let attempt=0;attempt<3&&!blob;attempt++){
       try{
-        const response=await fetch('/api/code-preview',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({value:text,format:normalized})});
+        const response=await fetchServer('/api/code-preview',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({value:text,format:normalized})});
         if(!response.ok){const result=await response.json().catch(()=>({}));throw new Error(result.error||'No se pudo generar el código.')}
         blob=await response.blob();
-      }catch(error){lastError=error;if(attempt<2)await new Promise(r=>setTimeout(r,600));}
+      }catch(error){lastError=error;if(error.network)break;if(attempt<2)await new Promise(r=>setTimeout(r,600));}
     }
     if(!blob)throw lastError||new Error('No se pudo generar el código.');
     if(preview.dataset.requestId!==requestId||!preview.isConnected||preview.closest('.modal')?.hidden)return;
@@ -118,7 +134,21 @@ function positionScanner(readerSelector,videoSelector,controlsSelector,beforeSel
 function queue(){return JSON.parse(localStorage.getItem('si_queue')||'[]')} function setQueue(q){localStorage.setItem('si_queue',JSON.stringify(q));const el=$('#queue'); if(el) el.textContent=q.length?`Pendientes offline: ${q.length}`:''}
 async function syncQueue(){if(!navigator.onLine||!token)return;let q=queue(),rest=[];for(const item of q){try{await api('/api/scan',{method:'POST',body:JSON.stringify(item)})}catch(e){rest.push(item)}}setQueue(rest);if(q.length&&!rest.length)alert('Escaneos offline sincronizados')}
 window.addEventListener('online',syncQueue);
-$('#login-form').onsubmit=async e=>{e.preventDefault();try{const d=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:$('#email').value,password:$('#password').value,mfa:$('#mfa').value})}).then(async r=>{const x=await r.json();if(!r.ok)throw new Error(x.error);return x});token=d.token;me=d.user;localStorage.setItem('si_token',token);show()}catch(x){$('#login-error').textContent=x.message}};
+$('#login-form').onsubmit=async e=>{
+  e.preventDefault();
+  const errEl=$('#login-error'),btn=e.target.querySelector('button');
+  errEl.textContent='';btn.disabled=true;btn.textContent='Entrando…';
+  try{
+    const r=await fetchServer('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:$('#email').value,password:$('#password').value,mfa:$('#mfa').value})},10000);
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error(d.error||'No se pudo iniciar sesión');
+    token=d.token;me=d.user;localStorage.setItem('si_token',token);show();
+  }catch(x){errEl.textContent=x?.message||'No se pudo iniciar sesión'}
+  finally{btn.disabled=false;btn.textContent='Entrar'}
+};
+// Si la pantalla viene de la caché (service worker) pero el servicio no
+// responde, avisar de inmediato en vez de esperar al intento de login.
+fetchServer('/health',{},4000).catch(()=>{if(!$('#login').hidden)$('#login-error').textContent=SERVER_DOWN_MSG});
 $('#logout').onclick=()=>{token='';localStorage.removeItem('si_token');location.reload()};
 function show(){$('#login').hidden=true;$('#shell').hidden=false;$('#nav').innerHTML=NAV.map(([k,v])=>`<button data-v="${k}">${v}</button>`).join('');document.querySelectorAll('#nav button').forEach(b=>b.onclick=()=>go(b.dataset.v));setQueue(queue());syncQueue();go('inicio')}
 let stopScan=async()=>{};
@@ -458,7 +488,7 @@ async escanear(){const sites=await api('/api/sites');cache.sites=sites;$('#view'
   $('#startcam').parentElement.append(photoLabel);
   photoInput.onchange=async()=>{const file=photoInput.files?.[0];if(!file)return;photoInput.disabled=true;try{await scanner.scanImage(file)}catch(error){$('#scanmsg').textContent=error.message||'No se pudo leer la imagen.'}finally{photoInput.value='';photoInput.disabled=false}};
   stopScan=async()=>{await scanner.stop()}; $('#startcam').onclick=scanner.start; $('#stopcam').onclick=scanner.stop;
-  $('#scanform').onsubmit=async e=>{e.preventDefault();const code=$('#code').value.trim(); if(!code){$('#scanmsg').textContent='Escribe o escanea un código.';return;} const item={code,status:$('#status').value,site_id:$('#site').value,client_event_id:uid()}; try{const d=await api('/api/scan',{method:'POST',body:JSON.stringify(item)}); $('#scanmsg').textContent=d.duplicate?'Ya estaba registrado, no se duplicó.':d.out_of_radius?'Registrado fuera de radio, queda marcado.':'Escaneo registrado.'; $('#code').value=''; showScannedCode(''); $('#code').focus(); }catch(err){ if(!navigator.onLine){const q=queue(); q.push(item); setQueue(q); $('#scanmsg').textContent='Sin conexión: quedó en cola offline.';} else $('#scanmsg').textContent=err.message; }}; 
+  $('#scanform').onsubmit=async e=>{e.preventDefault();const code=$('#code').value.trim(); if(!code){$('#scanmsg').textContent='Escribe o escanea un código.';return;} const item={code,status:$('#status').value,site_id:$('#site').value,client_event_id:uid()}; try{const d=await api('/api/scan',{method:'POST',body:JSON.stringify(item)}); $('#scanmsg').textContent=d.duplicate?'Ya estaba registrado, no se duplicó.':d.out_of_radius?'Registrado fuera de radio, queda marcado.':'Escaneo registrado.'; $('#code').value=''; showScannedCode(''); $('#code').focus(); }catch(err){ if(!navigator.onLine||err.network){const q=queue(); q.push(item); setQueue(q); $('#scanmsg').textContent='Sin conexión con el servidor: quedó en cola offline.';} else $('#scanmsg').textContent=err.message; }}; 
 },
 
 async equipos(){const [rows,products,sites,subs,clients,responsibles]=await Promise.all([api('/api/equipment'),api('/api/products'),api('/api/sites'),api('/api/sublocations'),api('/api/clients'),api('/api/responsibles')]);cache.clients=clients;const canWrite=!me||me.role!=='LECTURA';
@@ -550,9 +580,9 @@ $('#equipment-form-content').replaceChildren(form);
     await api('/api/equipment'+(id?'/'+id:''),{method:id?'PUT':'POST',body:JSON.stringify(fd)});closeEquipmentForm();go('equipos');
   }catch(err){$('#eq-form-error').textContent=err.message;}};
   if(!canWrite){$('#eq-new').hidden=true;document.querySelectorAll('.toolbar #validate,.toolbar #confirm').forEach(b=>b.hidden=true);}
-  const upload=async confirm=>{const f=$('#csv').files[0];if(!f)return alert('Elige el CSV');const fd=new FormData();fd.append('file',f);const r=await fetch('/api/equipment/import?confirm='+confirm,{method:'POST',headers:{Authorization:'Bearer '+token},body:fd});const d=await r.json();$('#importmsg').textContent=`Correctos: ${d.ok}. Errores: ${(d.errors||[]).join(' | ')||'ninguno'}`;if(confirm&&d.ok)go('equipos')};
+  const upload=async confirm=>{const f=$('#csv').files[0];if(!f)return alert('Elige el CSV');const fd=new FormData();fd.append('file',f);try{const r=await fetchServer('/api/equipment/import?confirm='+confirm,{method:'POST',headers:{Authorization:'Bearer '+token},body:fd},60000);const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||'No se pudo importar el CSV');$('#importmsg').textContent=`Correctos: ${d.ok}. Errores: ${(d.errors||[]).join(' | ')||'ninguno'}`;if(confirm&&d.ok)go('equipos')}catch(err){$('#importmsg').textContent=err.message}};
   $('#validate').onclick=()=>upload(false); $('#confirm').onclick=()=>upload(true);
-  $('#export').onclick=async()=>{const r=await fetch('/api/equipment/export.csv',{headers:{Authorization:'Bearer '+token}});const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='equipos.csv';a.click()};
+  $('#export').onclick=async()=>{try{const r=await fetchServer('/api/equipment/export.csv',{headers:{Authorization:'Bearer '+token}},60000);if(!r.ok)throw new Error('No se pudo exportar el CSV');const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='equipos.csv';a.click()}catch(err){$('#importmsg').textContent=err.message}};
 },
 
 async existencias(){const rows=await api('/api/stock');$('#view').innerHTML=table(rows.map(r=>({...r,book:money(r.book_value_cents)})),[['site','Sede'],['sublocation','Sububicación'],['status','Estado'],['qty','Cantidad'],['book','Valor libro']])},
@@ -586,5 +616,5 @@ async usuarios(){const rows=await api('/api/users');$('#view').innerHTML=`<form 
 async auditoria(){const rows=await api('/api/audit');$('#view').innerHTML=table(rows,[['created_at','Fecha'],['user_email','Usuario'],['action','Acción'],['detail','Detalle'],['ip','IP']])}
 };
 
-if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js?v=20261224-formatos-lectura-v2',{updateViaCache:'none'}).then(r=>r.update()).catch(()=>{});
-if(token)api('/api/me').then(u=>{me=u;show()}).catch(()=>{token='';localStorage.removeItem('si_token')});
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js?v=20261225-servicio-no-disponible',{updateViaCache:'none'}).then(r=>r.update()).catch(()=>{});
+if(token)api('/api/me').then(u=>{me=u;show()}).catch(e=>{if(e.network){$('#login-error').textContent=SERVER_DOWN_MSG;return}token='';localStorage.removeItem('si_token')});
